@@ -10,7 +10,7 @@ OBS_SENDER = "KVLR PS5"  # the name OBS's Spout2 Capture source lists
 # Set once and changed on the launcher's Settings page (live, while playing too), so they stay out of the in-video
 # menu, which has to fit a 1080p picture with room for upstream's next settings (tests/test_settings.py).
 MENU_HIDDEN_GROUPS = {"OBS output", "PS5 connection", "Capture card", "Sound"}
-MENU_HIDDEN_KEYS = {"steady_pace", "polish_sharpen", "polish_edges", "polish_noise", "polish_clarity", "polish_grain"}  # set once on the launcher (the menu has no room left in Smoothness)
+MENU_HIDDEN_KEYS = {"steady_pace", "frame_timing", "polish_sharpen", "polish_edges", "polish_noise", "polish_clarity", "polish_grain"}  # set once on the launcher (the menu has no room left in Smoothness)
 
 # chiaki-ng's saved settings (Qt QSettings in the registry). The launcher (installer/launcher/KvlrChiaki.cs) writes the
 # "PS5 connection" choices there just before Play starts chiaki-ng.
@@ -103,6 +103,15 @@ def kvlr_specs(Spec, on_off: dict) -> tuple:
                     "1440": "Between the two", "1080": "Lightest: best for 90/120"},
              impact={"speed": "RIFE at 4K takes about 15 ms per AI frame on an RTX 5070 Ti, too slow for 90 "
                               "or 120 fps."}),
+        Spec("frame_timing", "Frame timing", ("even", "double"), "even",
+             {"even": "Even 60 fps", "double": "2x (one AI frame per real frame)"}, group="Smoothness",
+             applies=("hz", (60,)),
+             help="Even 60 fps fills every gap so motion stays at 60 whatever the game does. 2x puts exactly one AI "
+                  "frame halfway between each two real ones: the same at a steady 30 fps, but when the game dips to "
+                  "24 you get 48, half of them real, with less delay than Dip smoothing. Best on a G-Sync or "
+                  "FreeSync screen. For games at 30 fps or below; 60 fps menus play as usual. T switches it while "
+                  "you play. Changes at once.",
+             hints={"even": "Smoothest: 60 fps through dips", "double": "More real frames and less delay in dips"}),
         Spec("steady_pace", "Steady 60", (True, False), True, on_off, group="Smoothness",
              help="At 60 fps output, every frame reaches the screen (and OBS) on an even beat, 16.7 ms apart. "
                   "Without it, a slow AI frame (NVIDIA VFG High) goes out late and the next real frame right after "

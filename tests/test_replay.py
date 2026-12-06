@@ -320,3 +320,27 @@ def test_durations_and_names():
     assert replay._dur(30) == "30 s" and replay._dur(60) == "60 s" and replay._dur(120) == "2 min"
     assert replay._dur(300) == "5 min" and replay._dur(150) == "2.5 min"
     assert replay._snap_fps(29.6) == 30 and replay._snap_fps(88.9) == 90 and replay._snap_fps(37) == 37
+
+
+def test_two_saves_in_one_second_get_different_names(tmp_path):
+    """Both saves checked only that the clip's name was free, while the writing goes to name.part: the second one
+    now finds the first's .part and takes "(2)"."""
+    from framegen.replay import _unique
+    p = tmp_path / "SmoovPlay 2026-11-23 01-02-03.mp4"
+    first, second = _unique(p), _unique(p)
+    assert first == p
+    assert second == tmp_path / "SmoovPlay 2026-11-23 01-02-03 (2).mp4"
+    assert (tmp_path / (first.name + ".part")).exists() and (tmp_path / (second.name + ".part")).exists()
+    (tmp_path / (first.name + ".part")).rename(first)  # the first save finished
+    assert _unique(p) == tmp_path / "SmoovPlay 2026-11-23 01-02-03 (3).mp4"
+
+
+def test_a_save_that_fails_leaves_no_part_file(tmp_path):
+    """_unique makes the clip's .part before anything is written: when the remux fails (here, on video that isn't
+    MPEG-TS), that empty .part goes too, rather than staying beside the clips."""
+    from framegen.replay import _unique, to_mp4
+    p = _unique(tmp_path / "SmoovPlay 2026-11-27 01-02-03.mp4")
+    assert (tmp_path / (p.name + ".part")).exists()
+    with pytest.raises(Exception):
+        to_mp4(p, (b"not a video", [(0, 0, b"nor this")]), None, 0, 1)
+    assert list(tmp_path.iterdir()) == []

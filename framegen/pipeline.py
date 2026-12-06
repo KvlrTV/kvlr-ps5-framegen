@@ -10,6 +10,7 @@ import numpy as np
 import torch
 
 from .kvlr_pace import pace_for  # KVLR: Steady 60
+from .kvlr_double import Doubler, wanted as want_double  # KVLR: Frame timing 2x
 from .kvlr_capable import capable_fps, may_show, private_text  # KVLR: capable frame rate on the stats bar
 from . import delaytest
 from .cadence import Action, CadenceScheduler, CutDetector, DipWatch, DuplicateDetector, FrameTimeline, RhythmLock
@@ -433,6 +434,8 @@ class Pipeline:
         delay_test, test_mark = None, 0  # the delay test while it runs, and where its stretch of real_delay_ms starts
         # A 40-60 fps game: its frames' own timing, and evenly spaced frames from it (FrameTimeline). in_slot: which
         # frame (TimedFrame.id) is in each of the interpolator's two slots; timed frames go in only when needed.
+        # Both start afresh when interpolation is toggled: a new timeline numbers its frames from 0 again, so a
+        # slot still holding an old id could pass for a new frame and pair it with a picture from before.
         timeline, timed, in_slot = FrameTimeline(), False, [-1, -1]
         # A 30 fps game dipping below 30 (Dip smoothing): its frames timed as they arrive, on the same
         # timeline. dipping: the setting is on and DipWatch says the game is dipping now.
@@ -448,6 +451,7 @@ class Pipeline:
         test_at_60, at30_since = False, None
         last_new_at = None  # when the last new frame arrived (Stats.new_gaps_ms)
         pacer = None  # KVLR: Steady 60 (framegen/kvlr_pace.py)
+        double = None  # KVLR: Frame timing 2x while it runs (framegen/kvlr_double.py)
 
         def test_line() -> str:
             """Test mode's badge, and quality over the last ~30 scored frames (about a second). 90 fps draws frames
@@ -477,7 +481,7 @@ class Pipeline:
                 text = f"{label}  INTERP OFF" + (f"  {rates}" if rates else "")
             else:
                 text = f"{label}  INTERP ON  {rates or f'{hz} Hz'}  interp {np.mean(proc) if proc else 0.0:5.1f} ms"
-                cap = capable_fps(st, g) if hz == 60 and may_show(settings) else None  # KVLR: framegen/kvlr_capable.py
+                cap = capable_fps(st, g) if hz == 60 and double is None and may_show(settings) else None  # KVLR: framegen/kvlr_capable.py
                 if cap is not None:
                     text += f"  capped 60, capable ~{cap:.0f} fps"
                 if hz > 60 and shown + skipped:
@@ -499,7 +503,9 @@ class Pipeline:
                 parts.append((f"game {g:.0f}", "warn" if note else "dim"))
             if st.real_delay_ms:
                 parts.append((f"delay {np.median(st.real_delay_ms[-120:]):.0f} ms", "dim"))
-            if enabled and hz == 60 and not testing and may_show(settings):  # KVLR: capped at 60, and what it could do (framegen/kvlr_capable.py)
+            if enabled and double is not None:  # KVLR: Frame timing 2x
+                parts.append(("2x", "dim"))
+            elif enabled and hz == 60 and not testing and may_show(settings):  # KVLR: capped at 60, and what it could do (framegen/kvlr_capable.py)
                 cap = capable_fps(st, g)
                 if cap is not None:
                     parts.append((f"cap 60 | capable ~{cap:.0f}", "dim"))
@@ -553,6 +559,7 @@ class Pipeline:
                     st.simulated += 1
                 if settings.interp != enabled:
                     enabled, sched, quarter_due, ov_next = settings.interp, CadenceScheduler(), False, 0.0
+                    timeline, in_slot = FrameTimeline(), [-1, -1]  # afresh too: its frames are from before
                     print(f"[pipeline] interpolation {'ON' if enabled else 'OFF'}")
                 if settings.steady_hud != steady:
                     steady = settings.steady_hud
@@ -671,6 +678,26 @@ class Pipeline:
                 st.quarter_shown += 1
                 return True
 
+            # KVLR: Frame timing 2x (framegen/kvlr_double.py) on or off
+            want_2x = (enabled and sink is not None and gt_fn is None and "game_new" not in tick.extra
+                       and want_double(settings, hz, double is not None, seen_rate.fps()))
+
+            def show_2x(frame, item):
+                nonlocal early_cmd
+                early_cmd = present(frame, ov_text) or early_cmd
+                if item is not None and item.real:
+                    st.real_delay_ms.append((time.perf_counter() - item.t_arrival) * 1000)
+
+            if want_2x != (double is not None):
+                if double is not None:
+                    double.flush(t0, show_2x)  # (a frame not due yet is dropped: this tick's is newer)
+                double, sched, unshown = Doubler() if want_2x else None, CadenceScheduler(), None
+                print(f"[pipeline] frame timing 2x {'on: one AI frame for each real one' if want_2x else 'off'}")
+            if double is not None:
+                double.tick(tick.t_arrival)
+                double.waited = 0.0
+                dipping = False  # 2x times the dips itself
+
             if not enabled:
                 action, out = Action.CURRENT, tick.frame
                 quarter_due = timed = False
@@ -682,8 +709,11 @@ class Pipeline:
                 timeline.set_at_arrival(dipping)
                 added = timeline.tick(is_new, is_cut, tick.frame, tick.t_arrival)
                 was_timed = timed
-                timed = dipping or (timeline.uneven and sink is not None and gt_fn is None
-                                    and (settings is None or getattr(settings, "even_out", True)))
+                # Not before the timeline has a frame: interpolation turned on at a repeat tick, while the game was
+                # already dipping, asked place() for frames it didn't have (and the timeline was never fed while
+                # interpolation was off, so it held frames from before; it starts afresh at the toggle now).
+                timed = double is None and bool(timeline.frames) and (dipping or (timeline.uneven and sink is not None and gt_fn is None
+                                                               and (settings is None or getattr(settings, "even_out", True))))
                 if timed != was_timed:
                     if timed and dipping:
                         unshown = None
@@ -707,7 +737,19 @@ class Pipeline:
                     slot = 1 - slot
                     it.prepare(slot)  # (in_u8 holds this tick's frame)
                     in_slot[slot] = added.id
-                if timed:
+                if double is not None:  # KVLR: Frame timing 2x
+                    action, out = Action.CURRENT, tick.frame
+                    if is_new:
+                        mid = None
+                        work = 0.0
+                        if double.wants_mid() and not is_cut and not behind:
+                            double.flush(double.before_work(t0), show_2x)
+                            t_work = time.perf_counter()
+                            mid = self._generated(it.interpolate(slot, 0.5), gpu_out)
+                            work = time.perf_counter() - t_work
+                            action = Action.INTERP
+                        double.add(tick.frame, tick.t_arrival, mid, work)
+                elif timed:
                     if dipping:
                         st.dip_ticks += 1
                     else:
@@ -743,7 +785,7 @@ class Pipeline:
                 elif hz == 90 and action is Action.INTERP and show_early(1 / 3):
                     mid_t = 2 / 3
                 quarter_due = action is Action.INTERP
-                if timed:
+                if timed or double is not None:  # (KVLR: 2x)
                     pass  # shown above
                 elif action is Action.INTERP:
                     out = self._generated(it.interpolate(slot, mid_t), gpu_out)
@@ -767,7 +809,7 @@ class Pipeline:
                     key_gpu = it.in_u8.clone()
 
             t_ready = time.perf_counter()
-            last_proc = (t_ready - t0) * 1000
+            last_proc = (t_ready - t0 - (double.waited if double is not None else 0.0)) * 1000  # KVLR: 2x's waits aren't work
             (st.proc_interp_ms if action is Action.INTERP else st.proc_other_ms).append(last_proc)
             st.actions[action.value] += 1
             if on_tick is not None:
@@ -805,18 +847,27 @@ class Pipeline:
                             if hasattr(sink, "toast"):
                                 sink.toast(advice, 8.0)
                     ov_text, ov_next = overlay_text(), t_ready + 0.25
-                pacer = pace_for(pacer, settings, hz)  # KVLR: Steady 60, an even beat (framegen/kvlr_pace.py)
+                pacer = pace_for(pacer, settings, hz) if double is None else None  # KVLR: Steady 60, an even beat (framegen/kvlr_pace.py)
                 if pacer is not None and sink is not None:
                     pacer.wait(getattr(tick, "t_arrival", None))
-                cmd = present(out, ov_text) or early_cmd
+                if double is not None:  # KVLR: Frame timing 2x: what's due before the next tick, if anything
+                    waited = double.waited
+                    double.end_tick(show_2x)
+                    cmd = early_cmd
+                else:
+                    cmd = present(out, ov_text) or early_cmd
             t_shown = time.perf_counter()
             held = pacer.last_hold if pacer is not None and sink is not None else 0.0  # KVLR: not work
-            st.busy_ms.append((t_shown - t0 - held) * 1000)
+            if double is not None:  # KVLR
+                held = double.waited - waited
+            st.busy_ms.append((t_shown - t0 - (held if double is None else double.waited)) * 1000)
             if sink is not None:
                 st.sink_ms.append((t_shown - t_ready - held) * 1000)
 
             # Track when each real frame first reaches the screen (timed: when the game time shown reaches it).
-            if timed:
+            if double is not None:
+                pass  # KVLR: 2x noted them as it showed them
+            elif timed:
                 st.real_delay_ms.extend((t_shown - f.t_arrival) * 1000 for f in reached)
                 reached = ()
             elif action is Action.PENDING and unshown is not None:
@@ -865,6 +916,7 @@ class Pipeline:
                     else:
                         enabled = not enabled
                         sched = CadenceScheduler()
+                        timeline, in_slot = FrameTimeline(), [-1, -1]  # afresh too: its frames are from before
                         print(f"[pipeline] interpolation {'ON' if enabled else 'OFF'}")
 
         st.wall_s = time.perf_counter() - t_start

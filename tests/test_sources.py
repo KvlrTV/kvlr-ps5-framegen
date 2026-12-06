@@ -101,6 +101,8 @@ def test_a_file_standing_in_for_a_capture_card_matches_the_file_path(clip60):
     t0 = time.perf_counter()
     got, truths = [], []
     for t in cap:
+        if isinstance(t, Waiting):  # the reader fell behind for a moment (GitHub's shared Macs, 28 Nov): no frame
+            continue
         got.append((t.frame.copy(), t.content, t.truth_new, t.new_hint, None))
         if not t.truth_new:
             truths.append((t.content + 1, tm.gt(t.content + 1)))
@@ -176,6 +178,8 @@ class _Uneven:
         self.closed = True
 
 
+@pytest.mark.skipif(sys.platform == "darwin", reason="a real-time beat: on GitHub's shared macOS machines it came out "
+                    "7.5 ms off where the test allows 3 (24 Nov), and SmoovPlay doesn't run on macOS yet")
 def test_clock60_puts_uneven_frames_on_a_steady_beat():
     gaps = [0.0, 0.035, 0.004, 0.06, 0.012, 0.03]
     clock = Clock60(_Uneven(gaps), hz=100)

@@ -81,6 +81,13 @@ every frame was new, the pipeline took the game to be at 60 fps and made no AI f
 KvlrPC-NEW, GTA VI over a UGREEN 25773, about 38 s each, dropped capture frames: 1080p60 at 120 fps 39-40;
 1440p30 at 120 fps 19 with VFG medium but 248 with VFG high (too slow); 1440p30 at 60 fps (works at 1440p) 18.
 
+**Frame timing 2x (0.4.16)** (`framegen/kvlr_double.py`, setting `frame_timing`: even / double, launcher-only, live; key
+**T** in the video window; hooks marked `KVLR:` in `framegen/pipeline.py` and `io.py` `_on_key`). Exactly one AI frame
+halfway through each gap between real frames, instead of an even 60 fps. The same at a steady 30; in dips fewer frames
+(24 fps gives 48) but half of them real, and half a gap of waiting instead of Dip smoothing's whole one. 60 fps output
+only, games at about 36 fps or less; it replaces Dip smoothing and Steady 60 while it runs. Best with G-Sync/FreeSync.
+Log lines start `[2x]`. Tests: `tests/test_kvlr_double.py`.
+
 **One taskbar button** (`installer/launcher/KvlrTaskbar.cs`, hook in `Ui.cs` `Wire`): the launcher, the pipeline's
 video window and the chiaki-ng it started get the same `System.AppUserModel.ID` (`KvlrTV.KvlrPS5FrameGen`) plus the
 relaunch name and KVLR icon, set through each window's property store every 2 s, so Windows groups them under one

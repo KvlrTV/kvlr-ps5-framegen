@@ -40,9 +40,15 @@ from __future__ import annotations
 
 import ctypes
 import os
+import sys
 import time
 import uuid
-from ctypes import POINTER, WINFUNCTYPE, byref, c_char_p, c_int, c_long, c_size_t, c_uint, c_ulong, c_void_p
+from ctypes import POINTER, byref, c_char_p, c_int, c_long, c_size_t, c_uint, c_ulong, c_void_p
+
+if sys.platform == "win32":
+    from ctypes import WINFUNCTYPE
+else:  # importable elsewhere (its structures and the presentation choice are tested on macOS); never called there
+    from ctypes import CFUNCTYPE as WINFUNCTYPE
 
 # ---------------------------------------------------------------------------------------------- Windows constants
 DXGI_FORMAT_UNKNOWN = 0
@@ -275,8 +281,15 @@ class _Point(ctypes.Structure):
     _fields_ = [("x", c_long), ("y", c_long)]
 
 
-def display_hdr(hwnd=None) -> dict | None:
-    """The display a window is on (most of it), or without one the main display, from outputs(); None if unknown."""
+def display_hdr(hwnd=None, device: str | None = None) -> dict | None:
+    """The display a window is on (most of it), a given display device (`\\\\.\\DISPLAY1`), or without either the
+    main display, from outputs(); None if unknown."""
+    if device:
+        low = device.lower()
+        for o in outputs():
+            if o["name"].lower() == low:
+                return o
+        return None
     u32 = ctypes.WinDLL("user32")
     if hwnd is not None:
         u32.MonitorFromWindow.argtypes, u32.MonitorFromWindow.restype = [c_void_p, c_uint], c_void_p

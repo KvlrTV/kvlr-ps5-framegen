@@ -61,8 +61,14 @@ def test_wrap_only_beats_30_fps_capture_cards():
 
 
 def test_ntsc_rates_are_asked_for_exactly():
+    """An Elgato Cam Link 4K lists 59.9402 and refuses 166832 (that rate as FFmpeg rounds it); 59.94's 166833 works.
+    Upstream's exact_rate (0.3.14) asks for the same intervals as our old fix did."""
     from framegen.capture import Mode, open_options
-    assert open_options(Mode("nv12", True, 1920, 1080, 59.9402, 59.9402))["framerate"] == "59.94"
-    assert open_options(Mode("nv12", True, 3840, 2160, 29.97, 29.97), fps=30)["framerate"] == "29.97"
-    assert open_options(Mode("yuyv422", True, 1920, 1080, 10, 60.0002))["framerate"] == "60"
-    assert open_options(Mode("yuyv422", True, 2560, 1440, 10, 30), fps=30)["framerate"] == "30"
+
+    def interval(mode, **k):
+        num, den = map(int, open_options(mode, **k)["framerate"].split(":"))
+        return den * 10_000_000 // num
+    assert interval(Mode("nv12", True, 1920, 1080, 59.9402, 59.9402)) == 166833
+    assert interval(Mode("nv12", True, 3840, 2160, 29.97, 29.97), fps=30) == 333667
+    assert interval(Mode("yuyv422", True, 1920, 1080, 10, 60.0002)) in (166666, 166667)
+    assert interval(Mode("yuyv422", True, 2560, 1440, 10, 30), fps=30) == 333333

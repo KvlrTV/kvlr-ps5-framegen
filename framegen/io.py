@@ -17,6 +17,7 @@ import cv2
 import numpy as np
 
 from .fill import Panorama, layout, panorama_t, visible, wider
+from .glblit import Blitter
 
 TICK = 1.0 / 60.0
 
@@ -309,16 +310,63 @@ KEEP_HDR_REASON = ("With Windows' HDR on, the window always uses the low-delay p
                    "the display to SDR in fullscreen, which changes the colours.")
 
 
-def windows_hdr_on() -> bool:
-    """Whether the main display, where fullscreen goes, has Windows' HDR on (False if it can't be told)."""
+def windows_hdr_on(device: str | None = None) -> bool:
+    """Whether the chosen display (or main display, if None) has Windows' HDR on (False if it can't be told)."""
     if sys.platform != "win32":
         return False
     try:
         from .dxgi_present import display_hdr
-        d = display_hdr()
+        d = display_hdr(device=device) if device else display_hdr()
         return bool(d and d["hdr"])
     except Exception:  # noqa: BLE001 - unknown: OpenGL's own presentation, as before
         return False
+
+
+def _first_size(glfw, w: int, h: int) -> tuple[int, int]:
+    """The window's size when it opens. It's the frame's, at most 1600x900, and on a Mac also at most 90% of the
+    main display's usable area (a 13-inch MacBook is about 1470 points wide), keeping the frame's shape."""
+    ww, wh = min(w, 1600), min(h, 900)
+    if sys.platform == "darwin":
+        try:
+            _, _, aw, ah = glfw.get_monitor_workarea(glfw.get_primary_monitor())
+            k = min(1.0, 0.9 * aw / ww, 0.9 * ah / wh)
+            ww, wh = int(ww * k), int(wh * k)
+        except Exception:  # noqa: BLE001 - then the size other systems get
+            pass
+    return ww, wh
+
+
+def window_monitor(win: tuple[int, int, int, int], monitors: list[tuple]):
+    """The monitor a window (x, y, w, h) is mostly on, of monitors given as (handle, x, y, w, h): the one with the
+    most of the window on it, or the first (GLFW lists the primary monitor first) when it's on none of them."""
+    x, y, w, h = win
+    best, most = monitors[0][0], 0
+    for mon, mx, my, mw, mh in monitors:
+        area = max(0, min(x + w, mx + mw) - max(x, mx)) * max(0, min(y + h, my + mh) - max(y, my))
+        if area > most:
+            best, most = mon, area
+    return best
+
+
+def _mac_hide_bars(hide: bool) -> None:
+    """On a Mac, hides the menu bar and the Dock while SmoovPlay is the app in front, so a borderless window can cover
+    the whole screen like fullscreen. They slide in when the pointer reaches them, and come back by themselves when
+    another app is in front. hide=False puts them back. This goes through the Objective-C runtime, as GLFW has no
+    call for it. A failure only leaves them showing."""
+    import ctypes
+    import ctypes.util
+    try:
+        objc = ctypes.cdll.LoadLibrary(ctypes.util.find_library("objc"))
+        objc.objc_getClass.restype, objc.objc_getClass.argtypes = ctypes.c_void_p, [ctypes.c_char_p]
+        objc.sel_registerName.restype, objc.sel_registerName.argtypes = ctypes.c_void_p, [ctypes.c_char_p]
+        send = ctypes.cast(objc.objc_msgSend, ctypes.c_void_p).value
+        get = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)(send)
+        put = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_ulong)(send)
+        app = get(objc.objc_getClass(b"NSApplication"), objc.sel_registerName(b"sharedApplication"))
+        # NSApplicationPresentationAutoHideDock | AutoHideMenuBar, or Default
+        put(app, objc.sel_registerName(b"setPresentationOptions:"), (1 | 4) if hide else 0)
+    except Exception as e:  # noqa: BLE001 - it only affects the bars, and the picture goes on
+        print(f"[display] couldn't {'hide' if hide else 'show'} the menu bar and the Dock ({str(e)[:160]})")
 
 
 def _say_if_slow(what: str, t0: float, limit_ms: float = 250.0) -> None:
@@ -348,10 +396,11 @@ def _gl_image(GL, img: np.ndarray, hdr: bool):
 
 class _Panel:
     """A BGR image in a GL texture of its own, blitted 1:1 over the frame (menu, messages). hdr: over an HDR10
-    picture (see _gl_image)."""
+    picture (see _gl_image). blitter: the window's (framegen/glblit.py)."""
 
-    def __init__(self, GL, hdr: bool = False) -> None:
+    def __init__(self, GL, hdr: bool = False, blitter: Blitter | None = None) -> None:
         self.GL, self.w, self.h, self.hdr = GL, 0, 0, hdr
+        self.blitter = blitter if blitter is not None else Blitter(GL)
         self.tex, self.fbo = GL.glGenTextures(1), GL.glGenFramebuffers(1)
 
     def update(self, img: np.ndarray) -> None:
@@ -371,10 +420,8 @@ class _Panel:
 
     def blit(self, x: int, top: int) -> None:
         """top: GL y of the image's top edge (GL y grows upwards; image rows go down)."""
-        GL = self.GL
-        GL.glBindFramebuffer(GL.GL_READ_FRAMEBUFFER, self.fbo)
-        GL.glBlitFramebuffer(0, 0, self.w, self.h, x, top, x + self.w, top - self.h, GL.GL_COLOR_BUFFER_BIT,
-                             GL.GL_NEAREST)
+        self.blitter.copy(self.tex, self.w, self.h, self.fbo, (0, 0, self.w, self.h),
+                          (x, top, x + self.w, top - self.h), False)
 
     def close(self) -> None:
         self.GL.glDeleteFramebuffers(1, [self.fbo])
@@ -471,8 +518,9 @@ class GLWindowSink:
     does. vsync off presents immediately (lowest latency, may tear); on a G-Sync/FreeSync display vsync on lets
     VRR follow our frame timing instead of tearing. When the window is bigger than the frame it upscales: "fsr"
     with AMD FSR 1 (~0.1 ms GPU at 1440p), "vsr" with NVIDIA RTX Video Super Resolution (needs NVIDIA's package
-    or the RTX Video SDK, see framegen/rtxvsr.py, and frames on the GPU), "bilinear" with a plain filtered blit. A
-    look (framegen/looks.py, drawn by framegen/looks_gl.py) goes on after that, at the window's size.
+    or the RTX Video SDK, see framegen/rtxvsr.py, and frames on the GPU), "bilinear" with a plain filtered blit.
+    Sharpening (AMD's RCAS, framegen/fsr.py) goes on after any of them, or on the picture as it is, and a look
+    (framegen/looks.py, drawn by framegen/looks_gl.py) after that, at the window's size.
     Keys: m/Tab = settings menu (arrows + Enter in it, Esc back a page), i = interpolation on/off for this session, s = stats
     overlay (off, minimal, detailed), f = fullscreen, u = next upscaler, k = look on/off, j = next look (Shift+J:
     the one before), l = delay test (PS5 Remote Play), r = save the instant replay, b = save a before & after video
@@ -506,23 +554,32 @@ class GLWindowSink:
 
     def __init__(self, w: int, h: int, settings=None, restart_reasons=None, choices: dict | None = None,
                  unavailable: dict | None = None, overlay_of=None, hdr: bool = False, hdr_peak: float = 1000.0,
-                 window_keys: dict | None = None, clean_source: bool = False) -> None:
+                 window_keys: dict | None = None, clean_source: bool = False, monitor=None) -> None:
         import glfw
         from OpenGL import GL
 
+        from .glsl import context_hints
         from .menu import Menu
         from .settings import Settings
 
         self.settings = st = settings if settings is not None else Settings()
-        scaler, sharpness, vsr_quality = st.scaler, st.fsr_sharpness, st.vsr_quality
+        scaler, vsr_quality = st.scaler, st.vsr_quality
         self.glfw, self.GL, self.w, self.h = glfw, GL, w, h
         if not glfw.init():
             raise RuntimeError("glfw init failed")
+        if monitor is not None and overlay_of is None:
+            self.target_monitor = monitor
+        elif overlay_of is None and getattr(st, "monitor", "primary") != "primary":
+            from .displays import resolve_monitor
+            self.target_monitor = resolve_monitor(st.monitor)
+        else:
+            self.target_monitor = None
         self.dx = None  # a DxgiPresenter when the window presents through DXGI (_choose_presentation)
         self.overlay_of = overlay_of
         self.hdr10 = False  # presenting HDR10 (hdr asked for, and the swap chain could be made)
         self.keep_hdr = False  # presenting SDR through DXGI because Windows' HDR is on (KEEP_HDR)
         self.fs_style = FULLSCREEN_STYLE
+        self.windowed_pos = None
         self._choose_presentation(w, h, hdr, hdr_peak)
         if self.dx is None:
             if overlay_of is not None:  # borderless, on top, click-through, and not focused when it opens
@@ -530,15 +587,22 @@ class GLWindowSink:
                                     (glfw.FOCUSED, glfw.FALSE), (glfw.FOCUS_ON_SHOW, glfw.FALSE),
                                     (glfw.MOUSE_PASSTHROUGH, glfw.TRUE)):
                     glfw.window_hint(hint, value)
-            self.win = self.glwin = glfw.create_window(min(w, 1600), min(h, 900), "SmoovPlay", None, None)
+            else:
+                glfw.window_hint(glfw.VISIBLE, glfw.FALSE)
+            context_hints(glfw)  # OpenGL 4.1 core on a Mac, for the shaders
+            ww, wh = _first_size(glfw, w, h)
+            self.win = self.glwin = glfw.create_window(ww, wh, "SmoovPlay", None, None)
             glfw.default_window_hints()
+            if overlay_of is None:
+                self.windowed_pos = self._place_on_monitor(self.win, ww, wh)
+                glfw.show_window(self.win)
             glfw.make_context_current(self.win)
         glfw.swap_interval(1 if st.vsync else 0)
         # Fullscreen stays up when another window takes the focus (a click on a second display, a notification), as
         # borderless fullscreen does in games. GLFW's default minimises it, which with DXGI could also stall Present.
         glfw.set_window_attrib(self.win, glfw.AUTO_ICONIFY, glfw.FALSE)
         self._set_icon(glfw)
-        self.overlay, self.cmd, self.windowed_pos, self.remote = st.overlay, None, None, None
+        self.overlay, self.cmd, self.remote = st.overlay, None, None
         self.fill, self.panorama = st.fill, None  # Fill the screen (framegen/fill.py); Panorama's pass once used
         self._borderless = False  # fullscreen as a borderless window (_set_borderless)
         glfw.set_key_callback(self.win, self._on_key)
@@ -557,6 +621,7 @@ class GLWindowSink:
         self._keyed = False
         self._took_from: set = set()
 
+        self.blitter = Blitter(GL)  # plain copies to the screen: glBlitFramebuffer, or a shader where it's refused
         self.tex = GL.glGenTextures(1)
         GL.glBindTexture(GL.GL_TEXTURE_2D, self.tex)
         GL.glTexParameteri(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_MIN_FILTER, GL.GL_LINEAR)
@@ -586,7 +651,7 @@ class GLWindowSink:
         from .fsr import FsrScaler, GpuTimer
         self.fsr = self.vsr = self.vsr_out = None
         try:
-            self.fsr = FsrScaler(GL, sharpness, hdr=self.hdr10)
+            self.fsr = FsrScaler(GL, None, hdr=self.hdr10)  # (its sharpness is set for each frame: _sharpness)
         except Exception as e:  # noqa: BLE001 - shader trouble just means another scaler
             print(f"[display] FSR 1 unavailable ({str(e)[:200]})")
         self.vsr_why = ("it isn't used with HDR output yet" if self.hdr10 else
@@ -610,13 +675,13 @@ class GLWindowSink:
             self.mode = "vsr"
         if self.mode == "vsr" and not self._vsr_ready():
             self.mode = self.modes[0]
-        details = {"fsr": f" (sharpness {sharpness:g})", "vsr": f" (quality {vsr_quality})", "bilinear": "",
-                   "dlss": ""}  # KVLR
-        print(f"[display] upscaling with {self._name(self.mode)}{details[self.mode]}; u cycles "
+        details = {"fsr": "", "vsr": f" (quality {vsr_quality})", "bilinear": "", "dlss": ""}  # KVLR: dlss
+        print(f"[display] upscaling with {self._name(self.mode)}{details[self.mode]}, sharpening "
+              f"{self._sharp_text()}; u cycles "
               + " / ".join(self._name(m) for m in self.modes) + "; m opens the settings menu")
         self.timer = GpuTimer(GL)  # GPU time of the scale/draw step, reported on close
         from .kvlr_obs import ObsFeed  # KVLR: OBS output (framegen/kvlr_obs.py)
-        self.kvlr_obs = ObsFeed(GL, sharpness)
+        self.kvlr_obs = ObsFeed(GL)
         try:  # KVLR: picture for KVLR Remote Play (framegen/kvlr_remote.py, private build only)
             from .kvlr_remote import RemoteFeed
             self.kvlr_remote = RemoteFeed(GL)
@@ -639,13 +704,16 @@ class GLWindowSink:
                 print(f"[display] Looks unavailable ({str(e)[:200]})")
         self._frame_no = 0
         self._bake = None  # instant replay with "Looks in clips": (texture, framebuffer, CudaGLReader)
+        self._bake_sharp = None  # and the sharpened frame the look is drawn from: (texture, framebuffer)
         self._bake_said = False
 
         self.choices, self.unavailable = dict(choices or {}), dict(unavailable or {})
         self.note_presentation()
         self.menu = Menu(st, allowed=self.allowed, disabled=self.disabled, restart_reasons=restart_reasons)
-        self.menu_panel, self.toast_panel = _Panel(GL, self.hdr10), _Panel(GL, self.hdr10)
-        self.mini_panel, self._mini_state = _Panel(GL, self.hdr10), None  # the stats overlay, Minimal or Detailed
+        self.menu_panel = _Panel(GL, self.hdr10, self.blitter)
+        self.toast_panel = _Panel(GL, self.hdr10, self.blitter)
+        # the stats overlay, Minimal or Detailed
+        self.mini_panel, self._mini_state = _Panel(GL, self.hdr10, self.blitter), None
         self._detail_w, self._detail_ui = 0, None  # the detailed box's width so far, at this size (it only grows)
         self._menu_top = None  # (GL y of the menu's top, the picture's (y0, height) it was placed in) while it's open
         self._menu_state = self._toast_state = None
@@ -795,7 +863,10 @@ class GLWindowSink:
     # ---- presentation ----------------------------------------------------------
     def _set_icon(self, glfw) -> None:
         """SmoovPlay's logo in the title bar and on the taskbar instead of Python's: the plain SP at 16-32 px, the
-        full logo at 48 and 64 (framegen/assets, from docs/brand). A missing icon never stops a session."""
+        full logo at 48 and 64 (framegen/assets, from docs/brand). A missing icon never stops a session. Not on a Mac,
+        where windows have no icons of their own and GLFW only warns. The Dock shows the program's icon there."""
+        if sys.platform == "darwin":
+            return
         try:
             from pathlib import Path
 
@@ -812,11 +883,13 @@ class GLWindowSink:
 
     def _choose_presentation(self, w: int, h: int, hdr: bool, hdr_peak: float) -> None:
         """How frames reach the screen: self.dx, a DXGI swap chain, or None for OpenGL's own; and how fullscreen is
-        done (self.fs_style). DXGI for HDR output (hdr), when the main display has Windows' HDR on (KEEP_HDR), and for
-        settings "present" = Low delay in a window. Window capture's overlay always draws with OpenGL."""
+        done (self.fs_style). DXGI for HDR output (hdr), when the chosen display has Windows' HDR on (KEEP_HDR), and
+        for settings "present" = Low delay in a window. Window capture's overlay always draws with OpenGL."""
         st = self.settings
         if self.overlay_of is None:
-            hdr_on = KEEP_HDR and windows_hdr_on()
+            mon = getattr(self, "target_monitor", None)
+            device = mon.device if mon is not None else None
+            hdr_on = KEEP_HDR and (windows_hdr_on(device) if device else windows_hdr_on())
             if hdr:
                 self._open_dxgi(w, h, hdr=True, peak=hdr_peak)
                 self.hdr10 = self.dx is not None
@@ -850,21 +923,27 @@ class GLWindowSink:
         context of its own (GLFW NO_API); OpenGL draws on a hidden window (framegen/dxgi_present.py). In a window that
         skips the compositor's copy: less delay, and G-Sync/FreeSync work. Leaves self.dx None (and no windows) if
         any of it fails, so the caller opens the usual OpenGL window. hdr: a 10-bit HDR10 swap chain (HDR output).
-        keep_hdr: an 8-bit one because Windows' HDR is on (KEEP_HDR); only what's logged differs."""
+        keep_hdr: an 8-bit one because Windows' HDR is on (KEEP_HDR); only what's logged differs. DXGI is Windows'
+        own, so on other systems this fails before any window opens, and says so."""
         glfw = self.glfw
-        from .dxgi_present import DxgiPresenter
         win = glwin = None
         try:
+            if sys.platform != "win32":
+                raise RuntimeError("DXGI is Windows-only")
+            from .dxgi_present import DxgiPresenter
             glfw.window_hint(glfw.VISIBLE, glfw.FALSE)
             glwin = glfw.create_window(64, 64, "framegen (OpenGL)", None, None)
             glfw.default_window_hints()
             if not glwin:
                 raise RuntimeError("couldn't open an OpenGL context")
             glfw.window_hint(glfw.CLIENT_API, glfw.NO_API)
+            glfw.window_hint(glfw.VISIBLE, glfw.FALSE)
             win = glfw.create_window(min(w, 1600), min(h, 900), "SmoovPlay", None, None)
             glfw.default_window_hints()
             if not win:
                 raise RuntimeError("couldn't open the window")
+            self.windowed_pos = self._place_on_monitor(win, min(w, 1600), min(h, 900))
+            glfw.show_window(win)
             glfw.make_context_current(glwin)
             fw, fh = glfw.get_framebuffer_size(win)
             self.dx = DxgiPresenter(self.GL, glfw.get_win32_window(win), fw, fh, hdr=hdr, peak_nits=peak)
@@ -885,6 +964,7 @@ class GLWindowSink:
                 if wnd:
                     glfw.destroy_window(wnd)
             self.dx = None
+            self.windowed_pos = None
             if hdr:
                 print(f"[display] HDR output unavailable ({str(e)[:200]}); showing HDR in SDR")
             elif keep_hdr:
@@ -922,8 +1002,8 @@ class GLWindowSink:
     def disabled(self, key: str) -> str | None:
         if key == "vsr_quality" and self.vsr is None and self._vsr_args is None:
             return f"RTX VSR isn't available: {self.vsr_why}."
-        if key == "fsr_sharpness" and self.fsr is None:
-            return "FSR 1 couldn't start on this GPU."
+        if key == "sharpening" and self.fsr is None:
+            return "Sharpening uses FSR 1's shaders, which couldn't start on this graphics card."
         return self.unavailable.get(key)
 
     def _apply(self, key: str) -> None:
@@ -934,8 +1014,6 @@ class GLWindowSink:
                 self.mode = "vsr" if st.scaler == "dlss" else st.scaler
             else:
                 self.toast(f"RTX VSR couldn't start: {self.vsr_why}", 5.0)
-        elif key == "fsr_sharpness" and self.fsr is not None:
-            self.fsr.sharpness = st.fsr_sharpness
         elif key == "vsr_quality" and self.vsr is not None:
             self.vsr.quality = st.vsr_quality
         elif key == "overlay":
@@ -952,11 +1030,26 @@ class GLWindowSink:
                 self.toast("Fullscreen starts next time you press Play: Low delay works in a window only", 5.0)
                 return
             self._set_fullscreen(st.fullscreen)
-            if (st.fullscreen and self.dx is None and self.overlay_of is None and KEEP_HDR and windows_hdr_on()):
-                # Windows' HDR was turned on after the window opened (with OpenGL's own presentation)
-                self.toast("Windows' HDR is on now: fullscreen switches the display to SDR until you press Play again",
-                           6.0)
-                return
+            if st.fullscreen and self.dx is None and self.overlay_of is None and KEEP_HDR:
+                device = None
+                if sys.platform == "win32" and hasattr(glfw, "get_win32_adapter"):
+                    try:
+                        device = glfw.get_win32_adapter(self._monitor_under_window()) or None
+                    except Exception:  # noqa: BLE001
+                        device = None
+                if not device:
+                    mon = getattr(self, "target_monitor", None)
+                    device = mon.device if mon is not None else None
+                if windows_hdr_on(device) if device else windows_hdr_on():
+                    # Windows' HDR was turned on after the window opened (with OpenGL's own presentation)
+                    self.toast("Windows' HDR is on now: fullscreen switches the display to SDR until you press Play again",
+                               6.0)
+                    return
+        elif key == "monitor":
+            if not self.menu.open:
+                from .settings import BY_KEY
+                self.toast(f"Monitor: {BY_KEY['monitor'].name(st.monitor)} (next Play)", 4.0)
+            return
         elif key == "vsync":
             glfw.swap_interval(1 if st.vsync else 0)
         elif key in ("look", "look_on"):
@@ -1053,6 +1146,60 @@ class GLWindowSink:
             self.glfw.set_window_pos(self.win, r.x, r.y)
             self.glfw.set_window_size(self.win, r.w, r.h)
 
+    def _glfw_monitor(self):
+        """The GLFW monitor matching `target_monitor`, else GLFW's primary monitor."""
+        glfw = self.glfw
+        mon = getattr(self, "target_monitor", None)
+        if mon is None:
+            return glfw.get_primary_monitor()
+        monitors = glfw.get_monitors() or []
+        if sys.platform == "win32" and hasattr(glfw, "get_win32_adapter"):
+            want = mon.device.lower()
+            for m in monitors:
+                try:
+                    if (glfw.get_win32_adapter(m) or "").lower() == want:
+                        return m
+                except Exception:  # noqa: BLE001
+                    pass
+        for m in monitors:
+            try:
+                mx, my = glfw.get_monitor_pos(m)
+                mode = glfw.get_video_mode(m)
+                if (mx, my, mode.size.width, mode.size.height) == (mon.x, mon.y, mon.width, mon.height):
+                    return m
+            except Exception:  # noqa: BLE001
+                pass
+        for m in monitors:
+            try:
+                if glfw.get_monitor_pos(m) == (mon.x, mon.y):
+                    return m
+            except Exception:  # noqa: BLE001
+                pass
+        return glfw.get_primary_monitor()
+
+    def _place_on_monitor(self, win, ww: int, wh: int) -> tuple[int, int, int, int]:
+        """Places a windowed GL/DXGI window centred on the chosen monitor (moving before sizing)."""
+        glfw = self.glfw
+        mon = self._glfw_monitor()
+        ax = ay = aw = ah = 0
+        if mon is not None:
+            if hasattr(glfw, "get_monitor_workarea"):
+                ax, ay, aw, ah = glfw.get_monitor_workarea(mon)
+            if aw <= 0 or ah <= 0:
+                ax, ay = glfw.get_monitor_pos(mon)
+                mode = glfw.get_video_mode(mon)
+                aw, ah = mode.size.width, mode.size.height
+        if aw > 0 and ah > 0:
+            ww = min(ww, max(320, aw - 80))
+            wh = min(wh, max(180, ah - 80))
+            wx = ax + max(0, (aw - ww) // 2)
+            wy = ay + max(40 if ah > wh + 40 else 0, (ah - wh) // 2)
+        else:
+            wx, wy = 80, 80
+        glfw.set_window_pos(win, wx, wy)
+        glfw.set_window_size(win, ww, wh)
+        return (wx, wy, ww, wh)
+
     def _set_fullscreen(self, on: bool) -> None:
         glfw, win = self.glfw, self.win
         if self.overlay_of is not None:  # over the app's monitor, as a borderless window: no fullscreen mode change
@@ -1070,31 +1217,48 @@ class GLWindowSink:
             glfw.set_window_monitor(win, None, x, y, ww, wh, 0)
         else:
             self.windowed_pos = (*glfw.get_window_pos(win), *glfw.get_window_size(win))
-            mon = glfw.get_primary_monitor()
+            mon = self._monitor_under_window()
             mode = glfw.get_video_mode(mon)
             glfw.set_window_monitor(win, mon, 0, 0, mode.size.width, mode.size.height, mode.refresh_rate)
         _say_if_slow("fullscreen " + ("on" if on else "off"), t0)
         glfw.swap_interval(1 if self.settings.vsync else 0)
 
+    def _monitor_under_window(self):
+        """Where fullscreen goes: the monitor the window is mostly on, so F fills the screen it was moved to rather
+        than the primary one."""
+        glfw = self.glfw
+        monitors = []
+        for mon in glfw.get_monitors() or []:
+            mode = glfw.get_video_mode(mon)
+            if mode is not None:
+                monitors.append((mon, *glfw.get_monitor_pos(mon), mode.size.width, mode.size.height))
+        if not monitors:
+            return glfw.get_primary_monitor()
+        return window_monitor((*glfw.get_window_pos(self.win), *glfw.get_window_size(self.win)), monitors)
+
     def _set_borderless(self, on: bool) -> None:
         """Fullscreen as a borderless window over the monitor, as games' borderless mode (the standard presentation's
         fullscreen, and HDR output's): no GLFW fullscreen monitor, so no always-on-top window (Alt+Tab to another
         program puts that one in front) and no video mode request. Windows tucks the taskbar under it while it's in
-        front."""
+        front. On a Mac the menu bar and the Dock are hidden while SmoovPlay is in front (_mac_hide_bars)."""
         glfw, win = self.glfw, self.win
         if self._borderless == on:
             return
         t0 = time.perf_counter()
         if on:
             self.windowed_pos = (*glfw.get_window_pos(win), *glfw.get_window_size(win))
-            mon = glfw.get_primary_monitor()
+            mon = self._monitor_under_window()
             mx, my = glfw.get_monitor_pos(mon)
             mode = glfw.get_video_mode(mon)
+            if sys.platform == "darwin":  # first, or macOS keeps the window under the menu bar
+                _mac_hide_bars(True)
             glfw.set_window_attrib(win, glfw.DECORATED, glfw.FALSE)
             glfw.set_window_pos(win, mx, my)
             glfw.set_window_size(win, mode.size.width, mode.size.height)
         else:
             x, y, ww, wh = self.windowed_pos or (80, 80, min(self.w, 1600), min(self.h, 900))
+            if sys.platform == "darwin":
+                _mac_hide_bars(False)
             glfw.set_window_attrib(win, glfw.DECORATED, glfw.TRUE)
             glfw.set_window_pos(win, x, y)
             glfw.set_window_size(win, ww, wh)
@@ -1158,6 +1322,10 @@ class GLWindowSink:
             self.cmd = "save_replay"  # instant replay (framegen/replay.py), through the pipeline
         elif key == glfw.KEY_B:
             self.cmd = "save_compare"
+        elif key == glfw.KEY_T:  # KVLR: Frame timing, even 60 or 2x (framegen/kvlr_double.py)
+            st.step("frame_timing", 1, self.allowed)
+            self.toast("Frame timing: " + ("2x, one AI frame for each real one" if st.frame_timing == "double"
+                                           else "even 60 fps"), 3.0)
 
     # ---- drawing -------------------------------------------------------------
     def _layout(self) -> tuple[int, int, float, int, int, int, int]:
@@ -1228,9 +1396,7 @@ class GLWindowSink:
             GL.glBindFramebuffer(GL.GL_DRAW_FRAMEBUFFER, self._target())
             GL.glViewport(0, 0, fw, fh)
             GL.glClear(GL.GL_COLOR_BUFFER_BIT)
-            GL.glBindFramebuffer(GL.GL_READ_FRAMEBUFFER, self.fbo)
-            GL.glBlitFramebuffer(0, 0, self.w, self.h, x0, y0 + dh, x0 + dw, y0, GL.GL_COLOR_BUFFER_BIT,
-                                 GL.GL_LINEAR)
+            self._plain(x0, y0, dw, dh)
             dots = "." * (1 + int(time.perf_counter() - t0) % 3)
             self.toast(f"{text}{dots:<3}", 1.0)
             self._draw_ui(*visible(dw, dh, x0, y0, fw, fh))
@@ -1259,8 +1425,7 @@ class GLWindowSink:
             GL.glBindFramebuffer(GL.GL_DRAW_FRAMEBUFFER, self._target())
             GL.glViewport(0, 0, fw, fh)
             GL.glClear(GL.GL_COLOR_BUFFER_BIT)
-            GL.glBindFramebuffer(GL.GL_READ_FRAMEBUFFER, self.fbo)  # the last frame, plain (no upscaler or look)
-            GL.glBlitFramebuffer(0, 0, self.w, self.h, x0, y0 + dh, x0 + dw, y0, GL.GL_COLOR_BUFFER_BIT, GL.GL_LINEAR)
+            self._plain(x0, y0, dw, dh)  # the last frame, plain (no upscaler or look)
             self._draw_ui(*visible(dw, dh, x0, y0, fw, fh))
             self._present()
         self.settle()
@@ -1306,15 +1471,28 @@ class GLWindowSink:
         mode = self.mode
         if mode == "vsr" and not on_gpu:  # a CPU frame: VSR needs it on the GPU
             mode = "fsr" if self.fsr is not None else "bilinear"
+        fsr = upscale and mode == "fsr"
+        sharp = self._sharpness(fsr)  # RCAS for this frame: FSR 1's own pass, or on its own after the others
         label = self._name(mode) if upscale else "no upscale"
+        if sharp is not None and not fsr:
+            label += " + sharpening"
+        elif fsr and sharp is None:
+            label += " (no sharpening)"
         self._frame_no += 1
         plan = self.look_gl.plan(self.looks.current(), self.looks.rev) if self.look_gl is not None else None
         q = self.timer.begin()
+        if fsr:
+            self.fsr.sharpness = sharp
         if plan is not None:  # the upscaler draws into the look's input, and the look onto the screen
-            if upscale and mode == "fsr":
+            if fsr:
                 src, fbo = self.look_gl.input_target(dw, dh)
                 self.fsr.draw(self.tex, self.w, self.h, fbo, 0, 0, dw, dh)
                 flip_in = True  # (FSR draws upright)
+            elif sharp is not None:  # RCAS draws into the look's input, upright like FSR
+                sized = self._vsr_render(dw, dh)[0] if upscale and mode == "vsr" else self._sized(dw, dh)
+                src, fbo = self.look_gl.input_target(dw, dh)
+                self.fsr.sharpen(sized, fbo, 0, 0, dw, dh, sharp)
+                flip_in = True
             elif upscale and mode == "vsr":
                 src, flip_in = self._vsr_render(dw, dh)[0], False
             else:
@@ -1322,16 +1500,17 @@ class GLWindowSink:
             self.look_gl.draw(plan, src, flip_in, target, x0, y0, dw, dh, True, self._frame_no)
             GL.glViewport(0, 0, fw, fh)
             label += " + look"
-        elif upscale and mode == "fsr":
+        elif fsr:
             self.fsr.draw(self.tex, self.w, self.h, target, x0, y0, dw, dh)
+            GL.glViewport(0, 0, fw, fh)
+        elif sharp is not None:
+            sized = self._vsr_render(dw, dh)[0] if upscale and mode == "vsr" else self._sized(dw, dh)
+            self.fsr.sharpen(sized, target, x0, y0, dw, dh, sharp)
             GL.glViewport(0, 0, fw, fh)
         elif upscale and mode == "vsr":
             self._vsr_draw(x0, y0, dw, dh)
         else:
-            GL.glBindFramebuffer(GL.GL_READ_FRAMEBUFFER, self.fbo)
-            # Image row 0 is the top; GL row 0 is the bottom, so blit with destination Y flipped.
-            GL.glBlitFramebuffer(0, 0, self.w, self.h, x0, y0 + dh, x0 + dw, y0, GL.GL_COLOR_BUFFER_BIT,
-                                 GL.GL_LINEAR)
+            self._plain(x0, y0, dw, dh)
         if pano:
             self.panorama.draw(screen, fw, fh, panorama_t(fw, fh, self.w, self.h))
             label += " + panorama"
@@ -1364,12 +1543,48 @@ class GLWindowSink:
         cmd, self.cmd = self.cmd, None
         return cmd
 
+    def _sharpness(self, fsr: bool) -> float | None:
+        """RCAS's sharpness for a frame (Settings "Sharpening", in stops below its maximum), or None for none. fsr:
+        FSR 1 is enlarging this one. Carried over from FSR sharpening (0.3.14 and before), it applies only then, as
+        it did, until the player changes Sharpening (sharpen_fsr_only)."""
+        from .settings import SHARPEN_STOPS
+        st = self.settings
+        stops = SHARPEN_STOPS.get(st.sharpening)
+        if stops is None or self.fsr is None or (st.sharpen_fsr_only and not fsr):
+            return None
+        return stops
+
+    def _sharp_text(self) -> str:
+        """Sharpening for the log: "Medium", "Medium, only while FSR 1 enlarges (as before 0.3.15)", "Off"."""
+        from .settings import BY_KEY
+        st = self.settings
+        name = BY_KEY["sharpening"].name(st.sharpening)
+        if self.fsr is None:
+            return "unavailable (FSR 1's shaders couldn't start)"
+        if st.sharpen_fsr_only and st.sharpening != "off":
+            return name + ", only while FSR 1 enlarges (as before 0.3.15)"
+        return name
+
+    def _sized(self, dw: int, dh: int) -> int:
+        """The frame at dw x dh (row 0 = image top) for sharpening on its own: its texture as it is at the stream's
+        size, otherwise a bilinear copy into FSR's stage texture (as bilinear, or no upscale, draws it)."""
+        if (dw, dh) == (self.w, self.h):
+            return self.tex
+        tex, fbo = self.fsr.stage(dw, dh)
+        self.GL.glBindFramebuffer(self.GL.GL_DRAW_FRAMEBUFFER, fbo)
+        self.blitter.copy(self.tex, self.w, self.h, self.fbo, (0, 0, self.w, self.h), (0, 0, dw, dh), True)
+        return tex
+
+    def _plain(self, x0: int, y0: int, dw: int, dh: int) -> None:
+        """The frame's texture into the picture's rectangle with no upscaler: a bilinear copy (blit) to the bound
+        draw framebuffer. Image row 0 is the top and GL's row 0 the bottom, so the destination's Y is flipped."""
+        self.blitter.copy(self.tex, self.w, self.h, self.fbo, (0, 0, self.w, self.h), (x0, y0 + dh, x0 + dw, y0),
+                          True)
+
     def _vsr_draw(self, x0: int, y0: int, dw: int, dh: int) -> None:
         """RTX VSR from the staged RGBA frame straight into a window-sized GL texture, then a 1:1 blit."""
-        GL = self.GL
-        fbo = self._vsr_render(dw, dh)[1]
-        GL.glBindFramebuffer(GL.GL_READ_FRAMEBUFFER, fbo)
-        GL.glBlitFramebuffer(0, 0, dw, dh, x0, y0 + dh, x0 + dw, y0, GL.GL_COLOR_BUFFER_BIT, GL.GL_NEAREST)
+        tex, fbo = self._vsr_render(dw, dh)
+        self.blitter.copy(tex, dw, dh, fbo, (0, 0, dw, dh), (x0, y0 + dh, x0 + dw, y0), False)
 
     def _vsr_render(self, dw: int, dh: int) -> tuple[int, int]:
         """RTX VSR into the window-sized texture (row 0 = the image's top); returns (texture, framebuffer)."""
@@ -1467,35 +1682,57 @@ class GLWindowSink:
         return {"look-show": show, "look-hide": lambda _text: self.looks.show(None), "looks-reload": reload}
 
     def baked(self, frame):
-        """The frame just shown, with the look drawn on at the stream's size: for instant replay with "Looks in
-        clips" on (framegen/replay.py). Call right after write(), on its thread. The frame itself when no look is on,
-        or when the frames aren't on the graphics card (then it says so, once)."""
+        """The frame just shown, sharpened and with the look drawn on, at the stream's size: for instant replay with
+        "Looks in clips" on (framegen/replay.py). Call right after write(), on its thread. The frame itself when
+        neither is on, or when the frames aren't on the graphics card (then it says so, once). Sharpening carried
+        over from FSR sharpening isn't used here: it was only while FSR 1 enlarged the picture, and a clip isn't."""
         plan = self.look_gl.plan(self.looks.current(), self.looks.rev) if self.look_gl is not None else None
-        if plan is None:
+        sharp = self._sharpness(False)
+        if plan is None and sharp is None:
             return frame
         if not (_is_cuda(frame) and self.interop is not None):
             if not self._bake_said:
                 self._bake_said = True
-                print("[looks] Looks in clips needs the frames on the graphics card; clips are saved without it")
-                self.toast("Clips are saved without the look (it needs the frames on the graphics card)", 5.0)
+                what = "sharpening" if plan is None else "the look" if sharp is None else "the look or sharpening"
+                print(f"[looks] Looks in clips needs the frames on the graphics card; clips are saved without {what}")
+                self.toast(f"Clips are saved without {what} (it needs the frames on the graphics card)", 5.0)
             return frame
         import torch
         GL = self.GL
         if self._bake is None:
             from .glcuda import CudaGLReader
-            tex = GL.glGenTextures(1)
-            GL.glBindTexture(GL.GL_TEXTURE_2D, tex)
-            GL.glTexImage2D(GL.GL_TEXTURE_2D, 0, GL.GL_RGBA8, self.w, self.h, 0, GL.GL_RGBA, GL.GL_UNSIGNED_BYTE, None)
-            fbo = GL.glGenFramebuffers(1)
-            GL.glBindFramebuffer(GL.GL_FRAMEBUFFER, fbo)
-            GL.glFramebufferTexture2D(GL.GL_FRAMEBUFFER, GL.GL_COLOR_ATTACHMENT0, GL.GL_TEXTURE_2D, tex, 0)
+            tex, fbo = self._bake_target()
             self._bake = (tex, fbo, CudaGLReader(int(tex), self.w, self.h))
         tex, fbo, reader = self._bake
-        self.look_gl.draw(plan, self.tex, False, fbo, 0, 0, self.w, self.h, False, self._frame_no, "bake")
+        src = self.tex
+        if sharp is not None and plan is None:
+            self.fsr.sharpen(self.tex, fbo, 0, 0, self.w, self.h, sharp, flip=False)
+        elif sharp is not None:  # sharpened first, as on the screen, then the look
+            if self._bake_sharp is None:
+                self._bake_sharp = self._bake_target()
+            src = self._bake_sharp[0]
+            self.fsr.sharpen(self.tex, self._bake_sharp[1], 0, 0, self.w, self.h, sharp, flip=False)
+        if plan is not None:
+            self.look_gl.draw(plan, src, False, fbo, 0, 0, self.w, self.h, False, self._frame_no, "bake")
         GL.glViewport(0, 0, *self.glfw.get_framebuffer_size(self.win))
         rgba = torch.empty((self.h, self.w, 4), dtype=torch.uint8, device=frame.device)
         reader.read(rgba)
         return rgba[..., [2, 1, 0]]  # BGR, like the frame
+
+    def _bake_target(self) -> tuple[int, int]:
+        """An RGBA8 texture at the stream's size and its framebuffer, for baked(). Filtered without mipmaps, so the
+        look can read it (the sharpened frame it's drawn from)."""
+        GL = self.GL
+        tex = GL.glGenTextures(1)
+        GL.glBindTexture(GL.GL_TEXTURE_2D, tex)
+        for p, v in ((GL.GL_TEXTURE_MIN_FILTER, GL.GL_LINEAR), (GL.GL_TEXTURE_MAG_FILTER, GL.GL_LINEAR),
+                     (GL.GL_TEXTURE_WRAP_S, GL.GL_CLAMP_TO_EDGE), (GL.GL_TEXTURE_WRAP_T, GL.GL_CLAMP_TO_EDGE)):
+            GL.glTexParameteri(GL.GL_TEXTURE_2D, p, v)
+        GL.glTexImage2D(GL.GL_TEXTURE_2D, 0, GL.GL_RGBA8, self.w, self.h, 0, GL.GL_RGBA, GL.GL_UNSIGNED_BYTE, None)
+        fbo = GL.glGenFramebuffers(1)
+        GL.glBindFramebuffer(GL.GL_FRAMEBUFFER, fbo)
+        GL.glFramebufferTexture2D(GL.GL_FRAMEBUFFER, GL.GL_COLOR_ATTACHMENT0, GL.GL_TEXTURE_2D, tex, 0)
+        return tex, fbo
 
     def hide(self) -> None:
         """Take the window off the screen now, before what's left of stopping (clips finishing saving): close()
@@ -1523,6 +1760,7 @@ class GLWindowSink:
         self.menu_panel.close()
         self.toast_panel.close()
         self.mini_panel.close()
+        self.blitter.close()
         if self.vsr is not None:
             self._vsr_target_free()
             self.vsr.close()
@@ -1540,6 +1778,9 @@ class GLWindowSink:
             self._bake[2].close()
             self.GL.glDeleteFramebuffers(1, [self._bake[1]])
             self.GL.glDeleteTextures([self._bake[0]])
+        if self._bake_sharp is not None:
+            self.GL.glDeleteFramebuffers(1, [self._bake_sharp[1]])
+            self.GL.glDeleteTextures([self._bake_sharp[0]])
         if self.look_gl is not None:
             self.look_gl.close()
         self.looks.close()
@@ -1548,6 +1789,8 @@ class GLWindowSink:
         if self.dx is not None:
             self.dx.close()
             self.glfw.destroy_window(self.glwin)
+        if self._borderless and sys.platform == "darwin":
+            _mac_hide_bars(False)  # for the next window, as the program goes on
         self.glfw.destroy_window(self.win)
         self.glfw.terminate()
 
@@ -1559,9 +1802,11 @@ class WindowSink:
 
     NAME = "SmoovPlay"
 
-    def __init__(self, w: int, h: int) -> None:
+    def __init__(self, w: int, h: int, monitor=None) -> None:
         cv2.namedWindow(self.NAME, cv2.WINDOW_NORMAL | cv2.WINDOW_KEEPRATIO)
         cv2.resizeWindow(self.NAME, min(w, 1600), min(h, 900))
+        if monitor is not None:
+            cv2.moveWindow(self.NAME, monitor.x + 80, monitor.y + 80)
         self.full = False
         self.overlay = True
 

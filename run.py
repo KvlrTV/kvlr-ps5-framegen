@@ -257,6 +257,18 @@ def frame_log(results: str | None) -> str | None:
     return str(path)
 
 
+def close_interp(interp) -> None:
+    """Frees what an interpolator holds outside PyTorch (NVIDIA VFG's effect, framegen/vfg.py), when a session ends
+    or restarts. The others have nothing to close."""
+    close = getattr(interp, "close", None)
+    if close is None:
+        return
+    try:
+        close()
+    except Exception as e:  # noqa: BLE001 - on the way out anyway
+        print(f"[run] closing {type(interp).__name__}: {str(e)[:200]}")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("video", nargs="?", help="input video file")
@@ -336,6 +348,10 @@ def main() -> int:
     ap.add_argument("--vsync", action=argparse.BooleanOptionalAction, default=None,
                     help="vsync the window (use with G-Sync/FreeSync displays)")
     ap.add_argument("--fullscreen", action=argparse.BooleanOptionalAction, default=None, help="start fullscreen")
+    ap.add_argument("--monitor", default=None, metavar="MONITOR",
+                    help="which display to open on and check for HDR, resolution and refresh rate: 'primary', "
+                         "a monitor id, a Windows display name (DISPLAY1), or part of its name. Default: the saved "
+                         "setting")
     ap.add_argument("--fill", default=None, choices=BY_KEY["fill"].choices,
                     help="on a screen that isn't 16:9: fit (bars), zoom (crops), stretch or panorama; all of them the same 16:9 picture")
     ap.add_argument("--hdr", default=None, choices=BY_KEY["hdr"].choices,
@@ -351,8 +367,9 @@ def main() -> int:
                          "vsr = NVIDIA RTX Video Super Resolution, needs the RTX Video SDK (framegen/rtxvsr.py)")
     ap.add_argument("--vsr-quality", type=int, default=None, choices=[1, 2, 3, 4],
                     help="RTX VSR quality: 1 low ... 4 ultra (more GPU time per frame)")
-    ap.add_argument("--fsr-sharpness", type=float, default=None, choices=BY_KEY["fsr_sharpness"].choices,
-                    help="FSR 1 sharpening, in stops below maximum: 0 = sharpest, 1 = half, 2 = quarter")
+    ap.add_argument("--sharpening", default=None, choices=BY_KEY["sharpening"].choices,
+                    help="AMD RCAS sharpening after any upscaler, or with none (this run only, wherever the picture is "
+                         "drawn, as after changing it in Settings)")
     ap.add_argument("--hz", type=int, default=None, choices=[60, 90, 120],
                     help="output rate for a 30 fps game: 120 = 3 generated frames per real one (half-res flow by "
                          "default), 90 = 2 (needs a VRR/G-Sync screen or a 90 Hz mode to look even). Needs --display; "
@@ -442,15 +459,31 @@ def main() -> int:
         ap.error("give a video file, --capture N or --chiaki")
     print(f"[run] source: {src.info.name}")
 
+    from framegen import displays
+    all_monitors = displays.refresh()
     settings = Settings() if a.settings.lower() == "none" else Settings.load(Path(a.settings))
     for key, value in (("hz", a.hz), ("scaler", a.scaler), ("vsr_quality", a.vsr_quality),
-                       ("fsr_sharpness", a.fsr_sharpness), ("engine", "trt" if a.trt else a.engine),
+                       ("sharpening", a.sharpening), ("engine", "trt" if a.trt else a.engine),
                        ("interp", False if a.off else None), ("vsync", a.vsync), ("fullscreen", a.fullscreen),
                        ("minimize_chiaki", a.minimize_chiaki), ("simulate_30", True if a.test_mode else None),
                        ("steady_hud", a.steady_hud), ("vfg_quality", a.vfg_quality), ("present", a.present),
                        ("hdr", a.hdr), ("fill", a.fill)):
         if value is not None:
             settings.override(key, value)
+    if a.monitor is not None:
+        if a.monitor.lower() == displays.DEFAULT_MONITOR:
+            settings.override("monitor", displays.DEFAULT_MONITOR)
+        else:
+            picked_mon = displays.resolve_monitor(a.monitor, all_monitors, fallback=False)
+            if picked_mon is None:
+                avail = ", ".join(f"{m.name} ({m.id})" for m in all_monitors) or "none"
+                ap.error(f"--monitor: no display matching {a.monitor!r} (found: {avail})")
+            override_val = picked_mon.id if picked_mon.id in BY_KEY["monitor"].choices else displays.DEFAULT_MONITOR
+            settings.override("monitor", override_val)
+    target_mon = displays.resolve_monitor(settings.monitor, all_monitors)
+    if a.display and kind != "window" and target_mon is not None and len(all_monitors) > 1:
+        print(f"[run] monitor: {target_mon.name} ({target_mon.width}x{target_mon.height} @ {target_mon.hz} Hz"
+              + (", HDR" if target_mon.hdr else "") + (", primary" if target_mon.primary else "") + ")")
     # --model: one of the settings' choices, or another RIFE version for testing (not something the menu offers)
     test_model = a.model if a.model is not None and a.model not in BY_KEY["model"].choices else None
     if a.model is not None and test_model is None:
@@ -476,7 +509,7 @@ def main() -> int:
             hdr_out = "sdr8"
             if settings.hdr == "hdr10":
                 from framegen.dxgi_present import HDR_FORCE, display_hdr
-                shown = display_hdr()
+                shown = display_hdr(device=target_mon.device) if target_mon is not None else display_hdr()
                 if not a.display or a.display_cv or a.out:
                     print("[run] HDR output needs the video window; showing HDR in SDR")
                 elif HDR_FORCE or (shown is not None and shown["hdr"]):
@@ -501,6 +534,17 @@ def main() -> int:
         print(f"[run] {vfg_why[0]} Using {BY_KEY['model'].name(rife)}.")
         settings.override("model", rife)  # this run only: the saved choice comes back once VFG is set up
 
+    # Auto motion detail also goes by Auto-detect's last time at full detail on this graphics card: where that doesn't
+    # fit a frame (an RTX 20 card at 60 fps), Auto is half
+    from framegen.autodetect import LAPTOP_SHARE, SHARE, auto_scale, saved_full_ms
+    card = gpu_name()
+    card_full_ms = None if a.settings.lower() == "none" else saved_full_ms(Path(a.settings), card)
+    card_share = LAPTOP_SHARE if "laptop" in card.lower() else SHARE
+    if (a.scale is None and settings.motion == "auto" and card_full_ms is not None
+            and auto_scale(src.w, src.h, settings.hz, card_full_ms, card_share) < auto_scale(src.w, src.h, settings.hz)):
+        print(f"[run] motion detail Auto: half, as Auto-detect timed full detail at {card_full_ms:.1f} ms on this "
+              f"graphics card, more than {settings.hz} fps leaves")
+
     def session_config() -> dict:
         """What a session is built from; a restart is needed when this changes (keys: settings.SPECS)."""
         if (test_model or settings.model) == "vfg" and not dml_mode:
@@ -510,12 +554,12 @@ def main() -> int:
                     "dlssg_lite": settings.dlssg_lite}
         if a.scale is not None:
             scale = a.scale
-        else:  # Auto. On an RTX 4070 Ti SUPER (scripts/benchmark.py), per 30 fps game frame (33 ms): 120 Hz at 1080p
-            # needs half (full ~54 ms with display work); 1440p at 90 too (38 ms; half 26); 4K even at 60 Hz needs a
-            # quarter (full 52 ms, half 36, quarter 30: its motion worked out at 960x540, as half's is at 1080p).
-            scale = {"full": 1.0, "half": 0.5}.get(settings.motion) or (
-                0.25 if src.h > 1440 else
-                0.5 if settings.hz == 120 or (src.h > 1080 and settings.hz >= 90) else 1.0)
+        else:  # Auto (autodetect.auto_scale). On an RTX 4070 Ti SUPER (scripts/benchmark.py), per 30 fps game frame
+            # (33 ms): 120 Hz at 1080p needs half (full ~54 ms with display work); 1440p at 90 too (38 ms; half 26); 4K
+            # even at 60 Hz needs a quarter (full 52 ms, half 36, quarter 30: its motion worked out at 960x540, as
+            # half's is at 1080p).
+            scale = {"full": 1.0, "half": 0.5}.get(settings.motion) or auto_scale(
+                src.w, src.h, settings.hz, card_full_ms, card_share)
         engine = auto_engine(scale) if settings.engine == "auto" else settings.engine
         if dml_mode:
             engine = "dml"
@@ -630,12 +674,14 @@ def main() -> int:
     if a.out:
         choices["hz"] = (60,)
         unavailable["hz"] = "90/120 fps can't be recorded with --out yet."
-    window = (WindowSink(src.w, src.h) if a.display_cv else
+    win_mon = None if kind == "window" else target_mon
+    window = (WindowSink(src.w, src.h, monitor=win_mon) if a.display_cv else
               GLWindowSink(src.w, src.h, settings, restart_reasons, choices, unavailable,
                            overlay_of=src.where if kind == "window" else None, hdr=hdr10[0],
                            window_keys=window_keys if kind == "window" else None,
                            hdr_peak=min(hdr_peak or 1e9, 1000.0),
-                           clean_source=kind == "capture" and bool(getattr(src, "raw", False))) if a.display else None)
+                           clean_source=kind == "capture" and bool(getattr(src, "raw", False)),
+                           monitor=win_mon) if a.display else None)
     if hdr10[0] and not getattr(window, "hdr10", False):  # the window couldn't present HDR10: shown in SDR
         hdr10[0], hdr_out, hdr_peak = False, "sdr8", None
         for k in hdr10_rows:
@@ -824,6 +870,7 @@ def main() -> int:
             if hasattr(src, "hold"):
                 src.hold(True)  # no decoding on the GPU while the pipeline is rebuilt
             del pipe
+            close_interp(interp)
             interp = None
             gc.collect()
             torch.cuda.empty_cache()
@@ -860,6 +907,7 @@ def main() -> int:
             replay.close(wait_saves=30)  # a clip being saved is finished first; before & after carries on alone
         sink.close()
         src.close()
+        close_interp(interp)
         stop_results.set()
         if results_thread.is_alive():
             results_thread.join(timeout=5)  # so the last write below isn't racing one already under way

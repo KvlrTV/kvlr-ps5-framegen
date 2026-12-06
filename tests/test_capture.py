@@ -1,6 +1,11 @@
 """Capture cards (framegen.capture): reading DirectShow's listings, picking a format, converting raw frames, and the
 whole source with a raw video file standing in for a card. CPU only: no card, no GPU."""
 
+import sys
+import time
+import types
+from fractions import Fraction
+
 import cv2
 import numpy as np
 import pytest
@@ -119,10 +124,68 @@ def test_pick_prefers_raw_at_the_size_and_rate_asked_for():
 
 
 def test_open_options():
-    o = c.open_options(c.Mode("nv12", True, 1920, 1080, 59.94, 59.94))
-    assert o["video_size"] == "1920x1080" and o["pixel_format"] == "nv12" and o["framerate"] == "59.94"
+    o = c.open_options(c.Mode("nv12", True, 1920, 1080, 59.9402, 59.9402))
+    assert o["video_size"] == "1920x1080" and o["pixel_format"] == "nv12"
     assert int(o["rtbufsize"]) == 1920 * 1080 * 3 // 2 * 4
     assert c.open_options(c.Mode("mjpeg", False, 1920, 1080, 30, 60))["vcodec"] == "mjpeg"
+
+
+def _dshow_interval(framerate):
+    """What FFmpeg's DirectShow input asks the card for: the rate as num:den (av_parse_video_rate), then
+    den * 10^7 // num, rounded down (dshow.c), which must be within the card's [Min, Max]FrameInterval."""
+    num, den = map(int, framerate.split(":"))
+    assert num <= 1_001_000 and den <= 1_001_000  # FFmpeg would round a bigger one
+    return den * 10_000_000 // num
+
+
+@pytest.mark.parametrize("interval", [166666, 166667, 166833, 166834, 333333, 333334, 83333, 200000])
+def test_the_rate_asked_for_is_one_the_card_takes(interval):
+    """#72: a card that goes exactly 60 fps lists 166667 (100 ns units), which FFmpeg prints as 59.9999. Asking
+    for 59.9999 meant 166666, faster than the card goes, and it refused ("Could not set video options"); 59.94
+    cards the same. A fixed rate gets its own interval, and a range up to it gets 60 fps within it."""
+    listed = float(f"{1e7 / interval:g}")
+    fixed = c.open_options(c.Mode("nv12", True, 1920, 1080, listed, listed))
+    assert _dshow_interval(fixed["framerate"]) == interval
+    ranged = c.open_options(c.Mode("nv12", True, 1920, 1080, 25.0, listed))
+    assert interval <= _dshow_interval(ranged["framerate"]) <= 400000
+    assert _dshow_interval(ranged["framerate"]) == max(interval, 166667)  # 60 fps where the card goes that fast
+
+
+def test_a_refused_format_is_followed_by_the_next_way_to_open_the_card(monkeypatch, capsys):
+    """open_tries' order, as CardSource.open goes down it while the card refuses: the same format one step slower,
+    at its own rate, the card's other formats at that size (raw first), then whatever it sends by default."""
+    modes = [c.Mode("nv12", True, 1920, 1080, 59.9999, 59.9999), c.Mode("mjpeg", False, 1920, 1080, 30, 60),
+             c.Mode("yuyv422", True, 1920, 1080, 30, 60), c.Mode("nv12", True, 1280, 720, 60, 60)]
+    tried = []
+
+    def refuse(device, opts, audio_device=None):
+        tried.append(dict(opts))
+        raise c.FormatRefused(f"{device} refused the video format SmoovPlay asked for")
+    monkeypatch.setattr(c, "list_modes", lambda device: modes)
+    monkeypatch.setattr(c, "_open_card", refuse)
+    with pytest.raises(RuntimeError, match="refused every video format") as e:
+        c.CardSource.open("Game Capture HD60 S+", 1920, 1080, 60.0)
+    assert "Elgato" in str(e.value) and "HDR off" in str(e.value)
+    assert "The card offers: 1920x1080 59.9999 fps nv12, 1920x1080 30-60 fps MJPEG" in str(e.value)  # for the log
+    assert [t.get("pixel_format", t.get("vcodec")) for t in tried] == ["nv12", "nv12", "nv12", "yuyv422", "mjpeg",
+                                                                      None]
+    assert _dshow_interval(tried[1]["framerate"]) == _dshow_interval(tried[0]["framerate"]) + 1
+    assert "framerate" not in tried[2] and set(tried[-1]) == {"rtbufsize"}
+    out = capsys.readouterr().out
+    assert out.count("refused") == 6
+
+    def third_time(device, opts, audio_device=None):  # takes it at the format's own rate
+        tried.append(dict(opts))
+        if len(tried) < 3:
+            raise c.FormatRefused("refused")
+        return types.SimpleNamespace(opened=opts)
+    tried.clear()
+    monkeypatch.setattr(c, "_open_card", third_time)
+    monkeypatch.setattr(c, "CardSource", type("Card", (c.CardSource,), {"__init__": lambda self, container, *a, **k:
+                                                                          setattr(self, "container", container)}))
+    src = c.CardSource.open("Game Capture HD60 S+", 1920, 1080, 60.0)
+    assert len(tried) == 3 and "framerate" not in src.container.opened
+    assert "took 1920x1080 59.9999 fps nv12 at its own rate" in capsys.readouterr().out
 
 
 # ---- conversion
@@ -356,3 +419,143 @@ def test_frames_keep_the_cards_numbers_when_the_queue_drops_some(tmp_path):
     seqs = [t.extra["seq"] for t in ticks]
     assert len(ticks) < len(frames)
     assert seqs == sorted(set(seqs)) and seqs == [round(t.t_source * 240) for t in ticks]
+
+
+# ---- a live card: reading behind it, and not reading while the pipeline loads
+class _Packet(bytes):
+    """A DirectShow packet: the frame's bytes, with its stream, size and timestamp."""
+
+
+class _LiveCard:
+    """A live card standing in: raw NV12 frames at `fps` on the card's own clock. A packet comes when the reader asks
+    for it, but never before its time; when the reader is behind, the ones already due come at once, late against
+    their timestamps, as DirectShow's queue hands them over."""
+
+    def __init__(self, frames, fps=60.0, seconds=None):
+        h, w = frames[0].shape[:2]
+        self.fps, self.data = fps, [_to_nv12(f).tobytes() for f in frames]
+        self.n = int(seconds * fps) if seconds else len(frames)
+        cc = types.SimpleNamespace(width=w, height=h, name="rawvideo", format=types.SimpleNamespace(name="nv12"))
+        self.video = types.SimpleNamespace(codec_context=cc, average_rate=fps, base_rate=fps, guessed_rate=fps)
+        self.streams = types.SimpleNamespace(video=[self.video], audio=[])
+        self.closed = False
+
+    def demux(self, *streams):
+        t0 = time.perf_counter()
+        for k in range(self.n):
+            if self.closed:
+                return
+            if (wait := t0 + k / self.fps - time.perf_counter()) > 0:
+                time.sleep(wait)
+            p = _Packet(self.data[k % len(self.data)])
+            p.stream, p.size, p.pts, p.time_base = self.video, len(p), k * 1000, Fraction(1, round(self.fps * 1000))
+            yield p
+
+    def close(self):
+        self.closed = True
+
+
+def _slow_reads(monkeypatch, seconds):
+    """Reading each frame takes `seconds` (a 4K frame on a busy GPU); returns the count of frames read."""
+    read, convert = [0], c.CardSource._convert_raw
+
+    def slow(self, data):
+        read[0] += 1
+        time.sleep(seconds)
+        return convert(self, data)
+    monkeypatch.setattr(c.CardSource, "_convert_raw", slow)
+    return read
+
+
+def test_catch_up_follows_a_cards_drifting_clock_and_sees_a_queue_building():
+    up = c.CatchUp(60.0)
+    t = 0.0
+    for k in range(600):  # 10 s: a little jitter, and the clock drifting 40 ms a minute
+        t = k / 60
+        assert not up.behind(t, 0.005 + 0.004 * (k % 3) + 0.040 * t / 60)
+    late = [up.behind(t + k / 60, 0.012 + 0.008 * k) for k in range(1, 12)]  # reading falls behind, 8 ms a frame
+    # usually 5 ms late: behind once over 5 + 41.7 ms (2.5 frames), so from the 5th (52 ms) on
+    assert late.index(True) == 4 and all(late[4:])
+    assert not up.behind(t + 0.3, 0.012)  # and caught up
+
+
+@pytest.mark.skipif(sys.platform == "darwin", reason="real-time reads: on GitHub's shared macOS machines it got 24 "
+                    "frames in 2 s where the test wants over 40 (28 Nov)")
+def test_a_live_card_read_slower_than_it_sends_keeps_the_delay_low(monkeypatch, capsys):
+    """Reading each frame takes 25 ms against the card's 16.7: DirectShow's queue grew by a frame every three, which
+    at 4K was 1-2 s of delay (#68, #70). Frames that come too late are now skipped, unread, until it catches up."""
+    frames = [_blocks(seed=s)[0] for s in range(60, 64)]
+    read = _slow_reads(monkeypatch, 0.025)
+    card = _LiveCard(frames, seconds=2.0)
+    src = c.CardSource(card, "a 4K card", live=True, device="cpu", colour=(False, False))
+    ticks = _frames_of(src)
+    delays = [t.t_ready - t.t_source for t in ticks]
+    delays = [d - min(delays) for d in delays]
+    assert len(ticks) > 40 and src.caught_up > 20 and read[0] == len(ticks)
+    assert max(delays) < 0.15, max(delays)  # without catching up: about 1 s by the end
+    seqs = [t.extra["seq"] for t in ticks]  # still numbered as the card sent them, skipped ones counted
+    assert len({round(t.t_source * 60) - s for t, s in zip(ticks, seqs)}) == 1
+    out = capsys.readouterr().out
+    assert "behind the card" in out and "skipped to catch up with the card:" in out
+
+
+def test_a_live_card_isnt_read_until_the_pipeline_is_ready_nor_while_it_restarts(monkeypatch):
+    """Reading a frame means GPU work on another thread, which breaks the pipeline's CUDA graph captures (#73: the
+    graphs are captured after the card opens). So nothing is read before iterating, nor in hold(), and a read waits
+    for CAPTURE_LOCK; the card's frames still come and go meanwhile, and their timing is still measured."""
+    from framegen.sync import CAPTURE_LOCK
+    frames = [_blocks(seed=s)[0] for s in range(70, 74)]
+    read = _slow_reads(monkeypatch, 0.0)
+    src = c.CardSource(_LiveCard(frames, seconds=5.0), "a card", live=True, device="cpu", colour=(False, False))
+    time.sleep(0.25)
+    assert read[0] == 0 and src.q.empty() and len(src._late_v) > 5
+    with CAPTURE_LOCK:  # the graphs being captured
+        src._go.set()
+        time.sleep(0.15)
+        assert read[0] <= 1 and src.q.empty()
+    it = iter(src)
+    assert next(it).frame is not None
+    src.hold(True)
+    time.sleep(0.05)
+    before = read[0]
+    time.sleep(0.2)
+    assert read[0] <= before + 1
+    src.hold(False)
+    assert next(it).frame is not None and read[0] > before
+    src.close()
+
+
+def test_a_compressed_cards_queue_is_a_few_frames_not_seconds():
+    o = c.open_options(c.Mode("mjpeg", False, 3840, 2160, 30, 60))
+    assert o["vcodec"] == "mjpeg" and int(o["rtbufsize"]) <= 10_000_000  # was 99.5 MB: 1-3 s of 4K MJPEG
+    assert int(c.open_options(c.Mode("nv12", True, 3840, 2160, 60, 60))["rtbufsize"]) == 3840 * 2160 * 3 // 2 * 4
+
+
+# ---- the card's sound: said when none comes, or only silence (#41)
+def _sound_packet(level):
+    import av
+    pcm = np.full((1, 960 * 2), level, dtype=np.int16)  # 20 ms of 48 kHz stereo, every sample at `level`
+    fr = av.AudioFrame.from_ndarray(pcm, format="s16", layout="stereo")
+    fr.sample_rate = 48000
+    return types.SimpleNamespace(size=pcm.nbytes, decode=lambda: [fr])
+
+
+@pytest.mark.parametrize("level, said", [(None, "no sound came from"), (0, "was silent"), (40, "was silent"),
+                                         (2000, None)])
+def test_the_log_says_when_a_cards_sound_is_missing_or_silent(level, said, capsys, monkeypatch):
+    monkeypatch.setattr(c, "SOUND_CHECK_S", 0.3)
+    name = "Digital Audio Interface (USB3. 0 capture)"
+    src = c.CardSource(_LiveCard([_blocks(seed=80)[0]], seconds=1.0), "a stick", live=True, device="cpu",
+                       colour=(False, False), sound_name=name)
+    src.astream = object()  # (as if its sound device had opened with it)
+    if level is not None:
+        for _ in range(5):
+            src._sound(_sound_packet(level), time.perf_counter())
+    ticks = _frames_of(src)  # about 1 s: checked at 0.3 s, and at the end
+    out = capsys.readouterr().out
+    assert len(ticks) > 30
+    if said is None:
+        assert "no sound came" not in out and "silent" not in out
+    else:
+        assert out.count(said) == 2 and out.count(name) == 2  # (the device named)
+        assert "in 0.3 s" in out and "this session" in out

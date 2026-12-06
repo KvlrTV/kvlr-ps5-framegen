@@ -22,12 +22,12 @@ import os
 import time
 
 from .kvlr_settings import OBS_SENDER, OBS_SIZES
+from .settings import SHARPEN_STOPS
 
 
 class ObsFeed:
-    def __init__(self, GL, sharpness: float) -> None:
+    def __init__(self, GL) -> None:
         self.GL = GL
-        self.sharpness = sharpness
         self.sender = None
         self.fsr = None
         self.target = None  # (texture, framebuffer, w, h)
@@ -65,7 +65,7 @@ class ObsFeed:
             GL.glBlitFramebuffer(x0, y0, x0 + dw, y0 + dh, 0, 0, w, h, GL.GL_COLOR_BUFFER_BIT, GL.GL_NEAREST)
             how = "copy"
         elif self._fsr() is not None:
-            self.fsr.sharpness = st.fsr_sharpness
+            self.fsr.sharpness = SHARPEN_STOPS.get(st.sharpening)  # (None: off)
             self.fsr.draw(sink.tex, sink.w, sink.h, fbo, 0, 0, w, h)
             how = "fsr"
         else:  # no FSR: a filtered blit from the source frame (row 0 = image top, so flipped)
@@ -122,7 +122,7 @@ class ObsFeed:
         if self.fsr is None:
             try:
                 from .fsr import FsrScaler
-                self.fsr = FsrScaler(self.GL, self.sharpness)
+                self.fsr = FsrScaler(self.GL, None)
             except Exception as e:  # noqa: BLE001
                 print(f"[obs] FSR 1 unavailable for OBS output ({str(e)[:200]}); using bilinear")
                 self.fsr = False

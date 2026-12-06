@@ -32,16 +32,27 @@ import sys
 import threading
 import time
 from collections import deque
+from collections.abc import Callable, Iterator
 from dataclasses import asdict, dataclass
 
 import numpy as np
+
+from .sync import CAPTURE_LOCK
 
 # Raw formats, best first: NV12 is the smallest uncompressed format (4:2:0), YUY2/UYVY are 4:2:2 (more USB bandwidth,
 # same picture after 4:2:0 HDMI sources). Anything compressed comes after all of them, MJPEG last but one.
 RAW_RANK = {"nv12": 0, "yuyv422": 1, "uyvy422": 2, "yuv420p": 3, "bgr24": 4, "bgr0": 4, "rgb24": 4}
 COMPRESSED_RANK = {"mjpeg": 10}
 BYTES_PER_PIXEL = {"nv12": 1.5, "yuv420p": 1.5, "yuyv422": 2, "uyvy422": 2, "bgr24": 3, "rgb24": 3, "bgr0": 4}
+# A compressed frame's size, for sizing DirectShow's queue (open_options): a generous MJPEG frame, 2.5 MB at 4K. Read
+# as raw (3 bytes a pixel), the queue held 50 to 200 frames, one to three seconds of delay once the PC fell behind.
+COMPRESSED_BYTES_PER_PIXEL = 0.3
 CONVERTIBLE = ("nv12", "yuyv422", "uyvy422")  # converted here; anything else raw goes through PyAV's own conversion
+SOUND_CHECK_S = 10.0  # how long after starting a card's sound is checked for, once (CardSource._say_sound)
+HEARD_LEVEL = 64  # a 16-bit sample above this (of 32767, about -54 dBFS) is sound, not a silent line
+# A frame that comes off DirectShow more than this many frames later than the card's frames usually do: the PC has
+# fallen behind the card, and frames are skipped until it catches up (CatchUp).
+BEHIND_FRAMES = 2.5
 DAMAGED = object()  # a compressed frame the decoder couldn't read: skipped (CardSource._damaged)
 # No frame readable for this long: the card's frames aren't readable at all, and capture stops. Generous, as a stick
 # can send broken frames for a moment while it settles on the signal.
@@ -327,23 +338,65 @@ def open_failure(device: str, log: str, error: str) -> str:
     return ""
 
 
-def _open_card(device: str, opts: dict):
-    """av.open for a card's picture, with a plain-words reason when it fails (open_failure)."""
+class FormatRefused(RuntimeError):
+    """The card wouldn't take the format asked for ("Could not set video options"): another may do (CardSource.open)."""
+
+
+def _open_card(device: str, opts: dict, audio_device: str | None = None):
+    """av.open for a card's picture (and its sound device, if given), with a plain-words reason when it fails
+    (open_failure); FormatRefused when it's the format the card turned down."""
     import av
     import av.logging
     old = av.logging.get_level()
     av.logging.set_level(av.logging.WARNING)
+    url = f"video={device}" + (f":audio={audio_device}" if audio_device else "")
     try:
         with av.logging.Capture() as logs:
             try:
-                return av.open(f"video={device}", format="dshow", options=opts)
+                return av.open(url, format="dshow", options=opts)
             except Exception as e:  # noqa: BLE001 - reworded below when FFmpeg's messages say why
-                why = open_failure(device, "".join(msg for _, name, msg in logs if name == "dshow"), str(e))
+                log = "".join(msg for _, name, msg in logs if name == "dshow")
+                why = open_failure(device, log, str(e))
+                if "Could not set video options" in f"{log}\n{e}":
+                    raise FormatRefused(why) from e
                 if why:
                     raise RuntimeError(why) from e
                 raise
     finally:
         av.logging.set_level(old)
+
+
+def _open_with_sound(device: str, opts: dict, audio_device: str | None):
+    """The card's picture, with its sound device when there is one and it opens; FormatRefused goes to the caller."""
+    if audio_device:
+        try:  # a small sound buffer: DirectShow's default is half a second or more
+            return _open_card(device, {**opts, "audio_buffer_size": "20"}, audio_device)
+        except FormatRefused:
+            raise
+        except Exception as e:  # noqa: BLE001 - busy, gone, or no sound: the picture on its own
+            if audio_device == device:
+                print(f"[capture] no sound from the card itself ({str(e)[:120]}): playing without sound; pick "
+                      "a sound device in the launcher, or with --capture-audio (see --list-devices)")
+            else:
+                print(f"[capture] couldn't open the sound device ({str(e)[:120]}); playing without sound")
+    return _open_card(device, opts)
+
+
+def open_tries(mode: Mode, fps: float,
+               modes: Callable[[], list[Mode]]) -> Iterator[tuple[str, Mode | None, dict]]:
+    """(what, mode, av.open options) to open a card with, in order, for when it refuses one (#72): the mode picked;
+    one interval slower (the card's listing is rounded); at the format's own rate; the card's other formats at that
+    size, in pick_mode's order (`modes()` lists them, only if it comes to that); and whatever the card sends."""
+    yield mode.label(), mode, open_options(mode, fps)
+    yield f"{mode.label()} one step slower", mode, open_options(mode, fps, slower=1)
+    own = open_options(mode, fps)
+    del own["framerate"]
+    yield f"{mode.label()} at its own rate", mode, own
+    others = [m for m in modes() if (m.w, m.h) == (mode.w, mode.h) and m != mode
+              and (m.fmt in RAW_RANK or m.fmt in COMPRESSED_RANK)]
+    for m in sorted(others, key=lambda m: (RAW_RANK.get(m.fmt, COMPRESSED_RANK.get(m.fmt, 99)), -m.fps_max)):
+        yield m.label(), m, open_options(m, fps)
+    yield "the card's own format", None, {"rtbufsize": own["rtbufsize"]}
 
 
 def list_modes(device: str) -> list[Mode]:
@@ -386,16 +439,38 @@ def pick_mode(modes: list[Mode], w: int = 1920, h: int = 1080, fps: float = 60.0
     return best, "; ".join(notes)
 
 
-def open_options(mode: Mode, fps: float = 60.0, queue_frames: int = 4) -> dict:
+def frame_interval(mode: Mode, rate: float) -> int:
+    """The time between frames, in DirectShow's 100 ns units, for `rate` in a mode, kept within the mode's own range.
+    A card lists its range as intervals, which FFmpeg prints as rates to 6 digits ("59.9999" for 166667), so the
+    interval is worked back from those (#72: asking for 59.9999 meant 166666, faster than the card goes, and it
+    refused)."""
+    fastest = round(1e7 / mode.fps_max) if mode.fps_max > 0 else 1
+    slowest = round(1e7 / mode.fps_min) if mode.fps_min > 0 else fastest
+    return min(max(round(1e7 / rate), fastest), max(slowest, fastest))
+
+
+def exact_rate(interval: int) -> str:
+    """A frame rate for FFmpeg's DirectShow input that it turns back into exactly `interval`. It keeps the rate's
+    numerator and denominator at 1001000 at most, as a "num:den" pair (a decimal goes through a double first), then
+    works out den * 10^7 // num, rounding down, which must land on the interval: so the largest den that keeps num in
+    bounds, and the num that gives the interval."""
+    den = max(1, 1_001_000 * interval // 10_000_000)
+    num = den * 10_000_000 // interval
+    return f"{num}:{den}"
+
+
+MAX_SOUND_LATE_S = 0.080  # the most sound_late_s() takes off (or adds to) the sound's delay
+CALIBRATION_N = 100  # packets of each (about 2 s) that sound_late_s() is measured on, once, at the start
+
+
+def open_options(mode: Mode, fps: float = 60.0, queue_frames: int = 4, slower: int = 0) -> dict:
     """av.open options for a mode. rtbufsize caps DirectShow's own queue at a few frames: it only fills when we fall
-    behind, and frames dropped there are counted by FFmpeg ("real-time buffer too full")."""
+    behind, and frames dropped there are counted by FFmpeg ("real-time buffer too full"). A compressed format's frames
+    are counted at COMPRESSED_BYTES_PER_PIXEL. slower: that many 100 ns steps more between frames (open_tries)."""
     rate = min(fps, mode.fps_max) if mode.fps_max >= fps - 0.5 else mode.fps_max
-    # KVLR: NTSC rates as 59.94 / 29.97 (an Elgato Cam Link 4K reports 59.9402 and then refuses "59.9402" with "Could
-    # not set video options"); others as before
-    ntsc = round(rate * 1.001)
-    frate = f"{ntsc * 1000 / 1001:.2f}" if ntsc and abs(rate - ntsc * 1000 / 1001) < 0.002 else f"{rate:g}"
-    opts = {"video_size": f"{mode.w}x{mode.h}", "framerate": frate,
-            "rtbufsize": str(int(mode.w * mode.h * BYTES_PER_PIXEL.get(mode.fmt, 3) * queue_frames))}
+    per_pixel = BYTES_PER_PIXEL.get(mode.fmt, 3) if mode.raw else COMPRESSED_BYTES_PER_PIXEL
+    opts = {"video_size": f"{mode.w}x{mode.h}", "framerate": exact_rate(frame_interval(mode, rate) + slower),
+            "rtbufsize": str(int(mode.w * mode.h * per_pixel * queue_frames))}
     opts["pixel_format" if mode.raw else "vcodec"] = mode.fmt
     return opts
 
@@ -448,9 +523,35 @@ def raw_to_bgr_cpu(raw: np.ndarray, fmt: str, w: int, h: int) -> np.ndarray:
 
 
 # ----------------------------------------------------------------------------- the source
+class CatchUp:
+    """Whether the PC has fallen behind a card. A card's frames don't wait: when reading one takes longer than a frame
+    (4K at full motion detail), DirectShow queues the rest, and the delay grows by a frame every few until its queue
+    is full. So each frame's lateness (when it came off DirectShow, against its own timestamp) is compared with the
+    least of the last WINDOW_S seconds, and one more than BEHIND_FRAMES later than that is behind: the reader skips
+    reading it, which empties DirectShow's queue in a moment. The window follows a card's clock as it drifts (about
+    40 ms a minute on some, see sound_late_raw_s)."""
+
+    WINDOW_S = 10.0
+
+    def __init__(self, fps: float) -> None:
+        self.limit = max(BEHIND_FRAMES / max(fps, 1.0), 0.030)
+        self._lows: deque = deque()  # (time, lateness), the lateness rising: the window's least is first
+
+    def behind(self, now: float, late: float) -> bool:
+        while self._lows and self._lows[-1][1] >= late:
+            self._lows.pop()
+        self._lows.append((now, late))
+        while self._lows[0][0] < now - self.WINDOW_S:
+            self._lows.popleft()
+        return late - self._lows[0][1] > self.limit
+
+
 class CardSource:
     """Frames from a capture card as Ticks: read on a thread and queued (not "latest only", which would break repeat
-    detection); when the pipeline falls behind, the oldest frame goes and is counted in `dropped`.
+    detection); when the pipeline falls behind, the oldest frame goes and is counted in `dropped`. When the reading
+    itself falls behind the card (CatchUp), frames are skipped before they're read, counted in `caught_up`. A card's
+    frames are read on the GPU only once the pipeline is ready (iterating), and not while it restarts (hold): its CUDA
+    graphs are captured then, and GPU work on another thread breaks the capture (sync.CAPTURE_LOCK).
 
     Open a card with CardSource.open(name). Two kinds of file stand in for one, played at their own rate from when
     the pipeline starts reading: CardSource.raw_file(path, w, h, fmt, fps), raw frames read exactly as a card's are
@@ -463,7 +564,8 @@ class CardSource:
     """
 
     def __init__(self, container, name: str, live: bool, test=None, device: str | None = "auto",
-                 colour="auto", range_hint: str = "", queue_size: int = 3, decode_to: str = "", audio=None) -> None:
+                 colour="auto", range_hint: str = "", queue_size: int = 3, decode_to: str = "", audio=None,
+                 sound_name: str = "") -> None:
         from .sources import source_info
         self.container, self.live, self.test = container, live, test
         self.stream = container.streams.video[0]
@@ -492,6 +594,10 @@ class CardSource:
         self.dropped = 0
         self.damaged = 0  # frames the decoder couldn't read, skipped (_damaged)
         self._damaged_since: float | None = None  # when the current run of them began
+        # A live card's frames skipped to catch up with it (CatchUp). Only where each frame stands alone (raw, MJPEG):
+        # a skipped H.264 frame would break the ones after it.
+        self.caught_up = 0
+        self._catch = CatchUp(self.fps) if live and (self.raw or self.fmt == "mjpeg") else None
         self._stop = False
         self._go = threading.Event()
         self.q: queue.Queue = queue.Queue(maxsize=queue_size)
@@ -507,40 +613,57 @@ class CardSource:
         if not self.raw and not self._gpu_jpeg:
             print(f"[capture] {self.fmt.upper()} is compressed: each frame is decoded on the CPU, which can stutter. "
                   "If the card offers NV12 or YUY2 at this size, that's better.")
+        # The sound, watched so the log says when none came, or only silence (#41): count, heard, said yet
+        self.sound_name = sound_name or "the card"
+        self._sound_n, self._heard, self._sound_checked, self._t_go = 0, False, False, None
         if self.astream is not None:
             cc = self.astream.codec_context
-            print(f"[capture] sound: {cc.sample_rate} Hz, {cc.channels} channel(s), played on this PC, held back to "
-                  "meet the picture")
+            print(f"[capture] sound from {self.sound_name}: {cc.sample_rate} Hz, {cc.channels} channel(s), played on "
+                  "this PC, held back to meet the picture")
         threading.Thread(target=self._reader, daemon=True, name="capture").start()
 
     # ---- opening
     @classmethod
     def open(cls, device: str, w: int = 1920, h: int = 1080, fps: float = 60.0, mode: Mode | None = None,
              audio_device: str | None = None, audio=None, **kw) -> "CardSource":
-        """audio_device: the card's sound device (pick_audio), opened with the video; audio: what plays it."""
-        import av
+        """audio_device: the card's sound device (pick_audio), opened with the video; audio: what plays it. If the card
+        refuses the format, the next of open_tries is tried, each said in the log."""
+        modes: list[Mode] | None = None
         note = ""
         if mode is None:
-            mode, note = pick_mode(list_modes(device), w, h, fps)
+            modes = list_modes(device)
+            mode, note = pick_mode(modes, w, h, fps)
             if mode is None:
                 raise RuntimeError(f"capture card {device!r}: {note}")
         if note:
             print(f"[capture] {note}")
-        opts = open_options(mode, fps)
-        container = None
-        if audio_device and audio is not None:
-            try:  # a small sound buffer: DirectShow's default is half a second or more
-                container = av.open(f"video={device}:audio={audio_device}", format="dshow",
-                                    options={**opts, "audio_buffer_size": "20"})
-            except Exception as e:  # noqa: BLE001 - busy, gone, or no sound: the picture on its own
-                if audio_device == device:
-                    print(f"[capture] no sound from the card itself ({str(e)[:120]}): playing without sound; pick "
-                          "a sound device in the launcher, or with --capture-audio (see --list-devices)")
-                else:
-                    print(f"[capture] couldn't open the sound device ({str(e)[:120]}); playing without sound")
-        if container is None:
-            container = _open_card(device, opts)
-        return cls(container, f"Capture card ({device})", live=True, range_hint=mode.range, audio=audio, **kw)
+
+        def card_modes() -> list[Mode]:
+            nonlocal modes
+            if modes is None:
+                try:
+                    modes = list_modes(device)
+                except Exception:  # noqa: BLE001 - only for trying more formats
+                    modes = []
+            return modes
+
+        refused = []
+        for what, m, opts in open_tries(mode, fps, card_modes):
+            try:
+                container = _open_with_sound(device, opts, audio_device if audio is not None else None)
+            except FormatRefused:
+                refused.append(what)
+                print(f"[capture] {device} refused {what}")
+                continue
+            if refused:
+                print(f"[capture] {device} took {what}")
+            has_sound = bool(getattr(getattr(container, "streams", None), "audio", None))
+            return cls(container, f"Capture card ({device})", live=True, range_hint=m.range if m else "",
+                       audio=audio, sound_name=audio_device if audio_device and has_sound else "", **kw)
+        offers = ", ".join(m.label() for m in card_modes()) or "nothing it lists"
+        raise RuntimeError(f"{device} refused every video format SmoovPlay tried. Close Elgato's apps (4K Capture "
+                           "Utility, Studio, Camera Hub: also in the tray by the clock) and OBS, then press Play "
+                           f"again; if it still refuses, try with HDR off on the console. The card offers: {offers}")
 
     @classmethod
     def raw_file(cls, path: str, w: int, h: int, fmt: str, fps: float = 60.0, **kw) -> "CardSource":
@@ -607,6 +730,15 @@ class CardSource:
                 return self._damaged(e)
         return self._convert_raw(np.frombuffer(packet, dtype=np.uint8))
 
+    def _caught_up(self) -> None:
+        """A frame skipped because the reading fell behind the card (CatchUp): counted, and said once."""
+        self.caught_up += 1
+        if self.caught_up == 1:
+            fix = ("Capture card resolution 1440p, or Quarter motion detail, keeps up" if self.w * self.h > 2560 * 1440
+                   else "a lower Capture card resolution or motion detail keeps up")
+            print(f"[capture] this PC is behind the card at {self.w}x{self.h}: frames are skipped to keep the delay "
+                  f"low ({fix})")
+
     def _damaged(self, e: Exception):
         """A frame the decoder can't read, skipped and counted: cheap cards send the odd broken JPEG, often the first
         one. Capture stops only when none can be read for DAMAGED_GIVE_UP_S, and says so."""
@@ -651,8 +783,8 @@ class CardSource:
                     now_s = (t_src if t_src is not None else n / self.fps) + 1 / self.fps
                     while self._audio_wait and self._audio_wait[0][0] <= now_s:
                         self._play(self._audio_wait.pop(0)[1])
-                if frame is None:  # a damaged frame, skipped: numbered all the same, as a frame the card sent
-                    n += 1
+                if frame is None:  # a damaged frame, or one skipped to catch up: numbered all the same, as a frame
+                    n += 1         # the card sent
                     continue
                 tick = Tick(frame, t_arrival, 0, t_source=t_src, t_ready=time.perf_counter())
                 # Numbered as they come off the card, so a frame dropped from the queue below (the PC behind for a
@@ -691,7 +823,8 @@ class CardSource:
                     t_arrival = time.perf_counter()
                     start = fr.time if start is None else start
                     raw = fr.reformat(format=self.decode_to, dst_colorspace=space, dst_color_range=rng)
-                    frame = self._convert_raw(raw.to_ndarray().ravel())
+                    with CAPTURE_LOCK:
+                        frame = self._convert_raw(raw.to_ndarray().ravel())
                     if frame is not None:
                         yield frame, t_arrival, fr.time
             return
@@ -702,15 +835,27 @@ class CardSource:
             if packet.stream is not self.stream:
                 self._sound(packet, t_arrival)
                 continue
-            frame = self._convert(packet)
+            t_src = float(packet.pts * packet.time_base) if packet.pts is not None else None
+            behind = False
+            if t_src is not None:
+                self._late_v = (self._late_v + [t_arrival - t_src])[-120:]
+                behind = self._catch is not None and self._catch.behind(t_arrival, t_arrival - t_src)
+            if self.live and not self._go.is_set():
+                continue  # the pipeline is loading or restarting: not read, and nothing on the GPU (class docs)
+            if not self._sound_checked and self._t_go is not None and t_arrival - self._t_go >= SOUND_CHECK_S:
+                self._sound_checked = True
+                self._say_sound(f"in {SOUND_CHECK_S:g} s")
+            if behind:
+                self._caught_up()
+                yield None, t_arrival, None  # numbered as a frame the card sent, as a damaged one is
+                continue
+            with CAPTURE_LOCK:
+                frame = self._convert(packet)
             if frame is DAMAGED:
                 yield None, t_arrival, None
                 continue
             if frame is not None:
                 self._damaged_since = None
-                t_src = float(packet.pts * packet.time_base) if packet.pts is not None else None
-                if t_src is not None:
-                    self._late_v = (self._late_v + [t_arrival - t_src])[-120:]
                 yield frame, t_arrival, t_src
 
     # ---- sound
@@ -735,9 +880,24 @@ class CardSource:
             if self.live:
                 if fr.time is not None:
                     self._late_a = (self._late_a + [t_arrival - (fr.time + fr.samples / fr.sample_rate)])[-120:]
+                self._sound_n += 1
+                if not self._heard and np.abs(np.frombuffer(pcm, dtype=np.int16)).max() > HEARD_LEVEL:
+                    self._heard = True
                 self._play(pcm)
             else:
                 self._audio_wait.append((fr.time if fr.time is not None else 0.0, pcm))
+
+    def _say_sound(self, when: str) -> None:
+        """Into the log, if the card's sound was opened but none came, or only silence (#41: a stick that worked,
+        with no sound and nothing in the log to say why)."""
+        if self.astream is None or self._heard:
+            return
+        if self._sound_n == 0:
+            print(f"[capture] no sound came from {self.sound_name} {when}: pick the card's sound device on the Play "
+                  "page, and check Windows' sound settings (Input) show its level moving")
+        else:
+            print(f"[capture] the sound from {self.sound_name} was silent {when}: on the console, send the sound out "
+                  "over HDMI (on a PS5: Settings > Sound > Audio Output), with nothing plugged into the controller")
 
     def _play(self, pcm: bytes) -> None:
         from .io import Sound
@@ -758,6 +918,7 @@ class CardSource:
         if (now := time.perf_counter()) >= self._sound_report_t:
             self._sound_report_t = now + 60.0
             self._report_sound(final=False)
+            self._report_clocks()
 
     def _report_sound(self, final: bool) -> None:
         """Into the log: how the sound played (framegen.audio.sound_report), once a minute when something went
@@ -776,7 +937,26 @@ class CardSource:
         if line:
             print(f"[capture] sound{' this session' if final else ', last minute'}: {line}")
 
+    def _report_clocks(self) -> None:
+        """Into the log, once a minute at most and only when it's news: how late the card's sound and picture arrive
+        against their own timestamps now, against what sound_late_s() measured at the start. The picture's drifts
+        steadily (see sound_late_raw_s: about 43 ms a minute on an Elgato HD60 X, 150 lines in one long session), so
+        it's said the first time it's over 20 ms, and again only if it jumps (over 200 ms in a minute)."""
+        lates = self.sound_lates()
+        if lates is None:
+            return
+        drift = lates[0] - lates[1] - self.sound_late_raw_s()
+        last = getattr(self, "_clock_last", None)  # (None until it's been said once)
+        if last is not None or abs(drift) > 0.020:
+            self._clock_last = drift
+        if abs(drift) > 0.020 and (last is None or abs(drift - last) > 0.200):
+            print(f"[capture] sound clock: sound arrives {lates[0] * 1000:.0f} ms and picture {lates[1] * 1000:.0f} ms "
+                  f"after their timestamps, {drift * 1000:+.0f} ms off from the start" +
+                  (" (it drifts on, about 40 ms a minute on some cards; the sound's delay doesn't follow it: it uses "
+                   f"{self.sound_late_s() * 1000:+.0f} ms, measured at the start)" if last is None else ""))
+
     _delay_s: float | None = None
+    _late_cal: float | None = None
     _sound_report_t = 0.0
     _sound_seen: dict | None = None
     _rate, _channels = 48000, 2
@@ -788,11 +968,26 @@ class CardSource:
             out.append(self._replay_sound.popleft())
         return out
 
-    def sound_late_s(self) -> float:
-        """How much later the sound arrives than the picture, after their own timestamps (0 if not known)."""
+    def sound_lates(self) -> tuple[float, float] | None:
+        """(median lateness of the sound, of the picture), each against its own timestamps; None until known."""
         if len(self._late_v) < 10 or len(self._late_a) < 10:
-            return 0.0
-        return float(np.median(self._late_a) - np.median(self._late_v))
+            return None
+        return float(np.median(self._late_a)), float(np.median(self._late_v))
+
+    def sound_late_raw_s(self) -> float:
+        """How much later the sound arrives than the picture, after their own timestamps, the lateness of the
+        first CALIBRATION_N packets of each, then kept for the session (0 until known). The two clocks drift
+        apart afterwards (the card's picture by about 40 ms a minute: a console sends 59.94 Hz, the card numbers
+        its frames at 60), which is no delay of the picture's, so it's not followed."""
+        if self._late_cal is None:
+            if len(self._late_v) < CALIBRATION_N or len(self._late_a) < CALIBRATION_N:
+                return 0.0
+            self._late_cal = float(np.median(self._late_a) - np.median(self._late_v))
+        return self._late_cal
+
+    def sound_late_s(self) -> float:
+        """sound_late_raw_s(), kept within +-MAX_SOUND_LATE_S (a start-up hold-up could give a wild one)."""
+        return max(-MAX_SOUND_LATE_S, min(MAX_SOUND_LATE_S, self.sound_late_raw_s()))
 
     # The pipeline's side (as for chiaki-ng, framegen.chiaki_tap.ChiakiSource): the sound is held back to meet the
     # picture (Sound in sync); the delay test needs Remote Play.
@@ -809,9 +1004,24 @@ class CardSource:
 
     def __iter__(self):
         self.dropped = 0  # frames dropped while the pipeline was loading don't count
+        if self._t_go is None:
+            self._t_go = time.perf_counter()
         self._go.set()
         from .io import queue_ticks
         yield from queue_ticks(self.q, "the capture card")
+
+    def hold(self, on: bool) -> None:
+        """Stop reading while the pipeline restarts (on): a card's frames still come and go, but nothing is read on
+        the GPU. Off: start again from the next frame (the queued ones are stale by now)."""
+        if on:
+            self._go.clear()
+            return
+        while True:
+            try:
+                self.q.get_nowait()
+            except queue.Empty:
+                break
+        self._go.set()
 
     def close(self) -> None:
         self._stop = True
@@ -823,7 +1033,10 @@ class CardSource:
         if self.player is not None:
             self.player.close()
             self._report_sound(final=True)
+        if self._t_go is not None:
+            self._say_sound("this session")
         print(f"[capture] dropped frames: {self.dropped}"
+              + (f", skipped to catch up with the card: {self.caught_up}" if self.caught_up else "")
               + (f", damaged frames from the card skipped: {self.damaged}" if self.damaged else ""))
 
 
