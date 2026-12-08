@@ -39,6 +39,8 @@ body:
     attributes:
       label: What happened
       description: What you saw, what you expected, and anything you tried. A screenshot or a short clip helps.
+    validations:
+      required: true
   - type: textarea
     id: diagnostics
     attributes:
