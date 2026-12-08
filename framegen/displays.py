@@ -18,7 +18,10 @@ DEFAULT_MONITOR = "primary"
 # Mutated in place by refresh() so framegen.settings.SPECS, Menu and specs_json() always see the current monitors.
 CHOICES: list[str] = [DEFAULT_MONITOR]
 NAMES: dict[str, str] = {DEFAULT_MONITOR: "Main display"}
-HINTS: dict[str, str] = {DEFAULT_MONITOR: "Always uses Windows' main display."}
+# Off Windows, list_monitors() finds none, so the setting only has "Main display" there: the system's own (#94).
+NO_MONITORS_HINT = ("Always uses Windows' main display." if sys.platform == "win32" else
+                    "Always uses the main display. Picking another monitor works on Windows only, for now.")
+HINTS: dict[str, str] = {DEFAULT_MONITOR: NO_MONITORS_HINT}
 
 _GENERIC_NAMES = {"generic pnp monitor", "generic non-pnp monitor"}
 
@@ -280,7 +283,7 @@ def refresh(monitors: list[Monitor] | None = None) -> list[Monitor]:
                 f"Windows' main display ({m.name}, {m.width}×{m.height} at {m.hz}\u00a0Hz)."
             )
         else:
-            HINTS[DEFAULT_MONITOR] = "Always uses Windows' main display."
+            HINTS[DEFAULT_MONITOR] = NO_MONITORS_HINT
         return monitors
 
     primary = next((m for m in monitors if m.primary), monitors[0])
