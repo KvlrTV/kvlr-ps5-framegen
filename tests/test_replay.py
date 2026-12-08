@@ -344,3 +344,19 @@ def test_a_save_that_fails_leaves_no_part_file(tmp_path):
     with pytest.raises(Exception):
         to_mp4(p, (b"not a video", [(0, 0, b"nor this")]), None, 0, 1)
     assert list(tmp_path.iterdir()) == []
+
+
+def test_only_the_after_track_lets_nvenc_queue_frames():
+    # #79: at 90 fps the after track's encoder fell behind waiting on each frame; it may now hold a few. The before
+    # track (and the other encoders) keep finishing each frame, so a before & after clip's two sides end together.
+    from types import SimpleNamespace
+
+    def opts(name, queued):
+        s = SimpleNamespace(codec_context=SimpleNamespace(), time_base=None)
+        replay._configure_video(s, name, 1920, 1080, 120, 0.14 * 1920 * 1080, True, queued=queued)
+        return s.codec_context.options
+
+    assert (opts("h264_nvenc", True)["delay"], opts("h264_nvenc", True)["zerolatency"]) == ("3", "0")
+    assert (opts("h264_nvenc", False)["delay"], opts("h264_nvenc", False)["zerolatency"]) == ("0", "1")
+    assert opts("h264_amf", True) == opts("h264_amf", False)
+    assert replay.ENCODERS["h264_nvenc"]["delay"] == "0"  # the table itself is untouched

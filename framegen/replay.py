@@ -67,6 +67,10 @@ ENCODERS = {
     "h264_qsv": {"preset": "veryfast", "forced_idr": "1", "bf": "0", "async_depth": "1"},
     "libx264": {"preset": "superfast", "tune": "zerolatency", "forced-idr": "1", "crf": "21"},
 }
+# The after track (every frame shown, up to 90 a second): NVENC may hold 3 frames instead of finishing each before
+# taking the next. Waiting on each, encoding fell behind at 90 fps once the pipeline stopped waiting for the graphics
+# card after each frame (#79): up to about 190 frames dropped a minute. A saved clip just ends 3 frames (33 ms) sooner.
+QUEUED = {"h264_nvenc": {"delay": "3", "zerolatency": "0"}}
 _works: dict[str, bool] = {}
 
 
@@ -101,13 +105,17 @@ def _try_encoder(name: str) -> bool:
         return False
 
 
-def _configure_video(stream, name: str, w: int, h: int, nominal: int, bits_per_frame: float, bt709: bool) -> None:
+def _configure_video(stream, name: str, w: int, h: int, nominal: int, bits_per_frame: float, bt709: bool,
+                     queued: bool = False) -> None:
+    """queued: the encoder may hold a few frames (QUEUED), for the live after track."""
     cc = stream.codec_context
     cc.width, cc.height, cc.pix_fmt = w, h, "yuv420p"
     cc.time_base = stream.time_base = Fraction(1, TB)
     cc.framerate = Fraction(nominal)
     cc.gop_size = 2 * nominal  # keyframes are asked for every KEY_EVERY_S anyway
     opts = dict(ENCODERS.get(name, {}))
+    if queued:
+        opts.update(QUEUED.get(name, {}))
     if name != "libx264":  # x264 goes by quality (crf); the others by bit rate
         rate = int(min(MAX_BITRATE, bits_per_frame * nominal))
         cc.bit_rate = rate
@@ -711,7 +719,7 @@ class Recorder:
     def _video_stream(self, container, enc: str, w: int, h: int, before: bool):
         nominal, bpp = (BEFORE_NOMINAL, BEFORE_BPP) if before else (AFTER_NOMINAL, AFTER_BPP)
         s = container.add_stream(enc, rate=nominal)
-        _configure_video(s, enc, w, h, nominal, bpp * w * h, self.device == "cuda")
+        _configure_video(s, enc, w, h, nominal, bpp * w * h, self.device == "cuda", queued=not before)
         return s
 
     def _encode_video(self, name: str, t: float, w: int, h: int, payload, release) -> None:
