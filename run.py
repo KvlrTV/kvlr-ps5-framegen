@@ -180,8 +180,9 @@ def write_stream_check(src, results: str | None) -> None:
         print(f"[results] couldn't write {path}: {e}")
 
 
-def open_capture(a, w: int, h: int, test):
-    """--capture: a card by name or number (framegen.capture), or a file standing in for one."""
+def open_capture(a, w: int, h: int, test, log_path: str | None = None):
+    """--capture: a card by name or number (framegen.capture), or a file standing in for one. log_path: the frame log
+    (CardSource; not with --capture-backend opencv)."""
     if a.capture_backend == "opencv":
         device = int(a.capture) if a.capture.isdigit() else a.capture
         return CaptureSource(device, w, h, fourcc=a.capture_fourcc, test=test)
@@ -190,7 +191,7 @@ def open_capture(a, w: int, h: int, test):
               "601-full": (False, True)}[a.capture_colour]
     sound = None if a.capture_audio == "off" else sound_player()
     if Path(a.capture).is_file():  # a recording standing in for a card: decoded, sent through the raw NV12 path
-        return capture.CardSource.video_file(a.capture, test=test, colour=colour, audio=sound)
+        return capture.CardSource.video_file(a.capture, test=test, colour=colour, audio=sound, log_path=log_path)
     name = a.capture
     devices = capture.list_devices()
     if name.isdigit():
@@ -220,7 +221,7 @@ def open_capture(a, w: int, h: int, test):
         if mode is None:
             sys.exit(f"[capture] {name} has no {a.capture_format} mode ({note})")
     return capture.CardSource.open(name, w, h, a.capture_fps, mode=mode, test=test, colour=colour,
-                                   audio_device=audio_device, audio=sound)
+                                   audio_device=audio_device, audio=sound, log_path=log_path)
 
 
 def sound_player():
@@ -238,9 +239,9 @@ FRAME_LOGS_KEPT = 10
 
 
 def frame_log(results: str | None) -> str | None:
-    """Played from the launcher (--results): a per-frame log of the stream next to the session's own (frames-<the
-    session's time>.csv: sizes, timing and the pipeline's calls, no pictures; about 1.5 MB per 5 min), for tuning
-    the repeat check on real games. The last FRAME_LOGS_KEPT are kept."""
+    """Played from the launcher (--results): a per-frame log of the stream or capture card next to the session's own
+    (frames-<the session's time>.csv: sizes, timing and the pipeline's calls, no pictures; about 1.5 MB per 5 min),
+    for tuning the repeat check on real games and finding hitches (#80). The last FRAME_LOGS_KEPT are kept."""
     if not results:
         return None
     r = Path(results)
@@ -306,7 +307,9 @@ def main() -> int:
     ap.add_argument("--chiaki-decoder", default="cuda", choices=["cuda", "sw", "d3d11va"],
                     help="how to decode the Remote Play stream (default cuda: NVDEC, frames stay on the GPU, ~1.5 ms "
                          "a frame; sw takes ~10 ms a frame on gameplay)")
-    ap.add_argument("--chiaki-log", metavar="CSV", help="write one row per tick: stream facts and pipeline decisions")
+    ap.add_argument("--frame-log", "--chiaki-log", dest="log_csv", metavar="CSV",
+                    help="write one row per tick: the source's facts and the pipeline's decisions (Remote Play, an "
+                         "app's frame tap or a capture card). From the launcher: frames-<time>.csv by the session log")
     ap.add_argument("--minimize-chiaki", action=argparse.BooleanOptionalAction, default=None,
                     help="minimise chiaki-ng's window while ours is up (it keeps streaming but stops drawing video "
                          "nobody sees, freeing GPU time); restored on exit. Default: the saved setting (on)")
@@ -439,7 +442,7 @@ def main() -> int:
         from framegen.tap import DEFAULT_NAME, open_tap
         try:  # compressed frames come through the same reader as chiaki-ng's, so they count as "chiaki" from here
             kind, src = open_tap(a.tap or DEFAULT_NAME, a.chiaki_decoder, wait_s=600, test=test,
-                                 log_path=a.chiaki_log)
+                                 log_path=a.log_csv)
         except (ValueError, TimeoutError) as e:
             print(f"[tap] {e}", file=sys.stderr)
             return 1
@@ -450,7 +453,7 @@ def main() -> int:
         if not a.chiaki_tap:  # chiaki-ng itself (tests use another tap): its codec, before it starts a stream
             from framegen.chiaki_settings import match_codec
             match_codec(settings.hdr, nvidia=not dml_mode, device=target_mon.device if target_mon is not None else None)
-        src = ChiakiSource(a.chiaki_decoder, wait_s=600, log_path=a.chiaki_log or frame_log(a.results),
+        src = ChiakiSource(a.chiaki_decoder, wait_s=600, log_path=a.log_csv or frame_log(a.results),
                            tap_name=a.chiaki_tap or NAME, test=test)
     elif kind == "capture":
         if a.capture is None:
@@ -462,7 +465,7 @@ def main() -> int:
             cw, ch = CAPTURE_SIZES[settings.capture_size]
         print(f"[capture] asking the card for {cw}x{ch}" + ("" if (cw, ch) == (1920, 1080) else
               " (Capture card resolution: every new frame is drawn at this size, so it costs more than 1080p)"))
-        src = open_capture(a, cw, ch, test)
+        src = open_capture(a, cw, ch, test, a.log_csv or frame_log(a.results))
     elif kind == "window":
         if not a.window:
             ap.error("--source window needs --window APP (python -m framegen.window --list shows the windows)")

@@ -579,6 +579,7 @@ class Pipeline:
                         it.set_steady(STEADY_HUD_THRESHOLD if steady else 0.0)
                     print(f"[pipeline] steady HUD {'ON' if steady else 'OFF'}")
             t0 = time.perf_counter()
+            extra0 = (st.quarter_shown, st.quarter_skipped)  # (for the frame log: this tick's extra frames)
             drain_gpu_events(sync=False)
             st.queue_ms.append((t0 - tick.t_arrival) * 1000)
             if torch.is_tensor(tick.frame):  # already on the GPU (hardware decoder)
@@ -794,6 +795,9 @@ class Pipeline:
             (st.proc_interp_ms if action is Action.INTERP else st.proc_other_ms).append(last_proc)
             st.actions[action.value] += 1
             if on_tick is not None:
+                if hz > 60:  # the extra in-between frames this tick showed, or skipped as it was behind (all before now)
+                    tick.extra["extra_shown"] = st.quarter_shown - extra0[0]
+                    tick.extra["extra_skipped"] = st.quarter_skipped - extra0[1]
                 on_tick(tick, diff, action, last_proc, t0)
 
             cmd = None

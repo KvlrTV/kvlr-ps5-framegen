@@ -277,6 +277,36 @@ def test_source_plays_a_raw_file_like_a_card(tmp_path, device):
     assert np.array_equal(frames[0], frames[1])  # a repeat stays bit-identical through the conversion
 
 
+def test_source_writes_a_frame_log(tmp_path):
+    # #80: a capture card's frame log, a row per tick as the pipeline calls log_tick (as it does for Remote Play)
+    import csv
+    from framegen.pipeline import Action
+    a, _ = _blocks(seed=5)
+    b, _ = _blocks(seed=6)
+    h, w = a.shape[:2]
+    log = tmp_path / "frames.csv"
+    src = c.CardSource.raw_file(_raw_file(tmp_path, [a, a, b, b]), w, h, "nv12", fps=240, device="cpu",
+                                colour=(False, False), log_path=str(log))
+    diff = types.SimpleNamespace(is_new=True, max_diff=3.5, mean_diff=0.25)
+    for i, tick in enumerate(src):
+        if i == 2:
+            tick.extra.update(extra_shown=1, extra_skipped=0)  # what the pipeline adds at 90/120 Hz
+        src.log_tick(tick, diff, Action.INTERP if i % 2 else Action.CURRENT, 1.5, time.perf_counter())
+    src.close()
+    src.close()  # twice is fine
+    rows = list(csv.reader(open(log, newline="")))
+    assert rows[0] == c.FRAME_LOG_COLUMNS
+    got = [dict(zip(rows[0], r)) for r in rows[1:]]
+    assert [r["tick"] for r in got] == ["0", "1", "2", "3"]
+    assert [r["seq"] for r in got] == ["0", "1", "2", "3"]
+    assert [round(float(r["t_card_ms"]) * 0.24) for r in got] == [0, 1, 2, 3]  # the card's clock, 240 fps
+    assert float(got[0]["late_ms"]) == 0.0  # against the first frame
+    assert all(float(r["convert_ms"]) >= 0 and float(r["wait_ms"]) >= 0 for r in got)
+    assert [r["action"] for r in got] == ["current", "interp", "current", "interp"]
+    assert (got[2]["extra_shown"], got[2]["extra_skipped"], got[1]["extra_shown"]) == ("1", "0", "")
+    assert (got[0]["dropped"], got[0]["image_says_new"], got[0]["proc_ms"]) == ("0", "1", "1.50")
+
+
 def test_source_test_mode_and_yuy2(tmp_path):
     from framegen.sources import TestMode
     frames = [_blocks(seed=s)[0] for s in range(10, 18)]
