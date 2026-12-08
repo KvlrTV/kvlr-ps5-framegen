@@ -297,6 +297,12 @@ SPECS: tuple[Spec, ...] = (
               "tearing, with a little more delay. With a G-Sync or FreeSync display, On gives you both: no tearing "
               "and low delay.",
          impact={"picture": "On: no tear lines.", "speed": "On can add up to one refresh of delay: 8 ms at 120 Hz, 17 at 60."}),
+    Spec("hide_cursor", "Hide cursor", (False, True), False, ON_OFF, group="Display",
+         help="Hides the mouse pointer while it's over the video, so it doesn't sit on the picture. It comes back "
+              "as soon as it leaves the video window.",
+         sources=("chiaki", "capture", "tap", "file", "sim"),
+         elsewhere={"window": "With app window capture, the pointer is the app's own: SmoovPlay's picture lets the "
+                              "mouse through to it."}),
     # framegen/dxgi_present.py. Standard stays the default until Low delay has been measured on more PCs.
     Spec("present", "Window presentation", ("gl", "dxgi"), "gl", {"gl": "Standard", "dxgi": "Low delay (Experimental)"},
          live=False, group="Display", applies=("fullscreen", (False,)),
