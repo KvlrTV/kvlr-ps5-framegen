@@ -104,6 +104,16 @@ SPECS: tuple[Spec, ...] = (
               "games aren't affected. Experimental: not tried with a real game yet.",
          impact={"picture": "Even motion in 40-60 fps games, instead of stutter.",
                  "speed": "About one frame (17 ms) more delay than showing their frames as they come."}),
+    # framegen/cadence.py FrameTimeline.fast. Tried on simulated 60 fps games (tests/test_timeline.py), not a real one
+    # yet. Only at 90 and 120 fps: at 60 a 60 fps game has no gaps to fill. Off by default while it's Experimental.
+    Spec("fill_60", "Frame generation for 60 fps games", (False, True), False, ON_OFF, group="Smoothness",
+         applies=("interp", (True,)), experimental=True,
+         help="At 90 or 120 fps output, a game running at 60 fps gets new frames between its own: one between each "
+              "pair at 120 fps, and two out of every three frames shown at 90. At 60 fps output there are no gaps "
+              "to fill, so its frames pass through as they are. Off shows a 60 fps game's frames as they come.",
+         impact={"picture": "60 fps games move like 90 or 120 fps.",
+                 "speed": "About 15 ms more delay at 120 fps (delay test, RTX 4090), and one AI frame per game frame, "
+                          "like a 30 fps game at 90 fps. A hitch adds up to a frame (17 ms) for a second or so."}),
     # framegen/cadence.py RhythmLock. Auto reads the game's frame rate from the stream (sizes, the picture), which a
     # still or dark scene can fool (Gotham Knights, locked at 30, read as 38-47 fps on PS5 Remote Play).
     Spec("game_fps", "Game frame rate", ("auto", "30"), "auto", {"auto": "Auto", "30": "30 fps"}, group="Smoothness",

@@ -216,8 +216,9 @@ The timeline shows 90 fps. At 60 fps there's one AI frame between each pair of r
   a little. Press **I** to compare with frame generation off.
 - **Sound stays in step** with a PS5 or a capture card: it's held back by as long as the picture spends in
   SmoovPlay. Capturing an app's window, the app plays its own sound, which comes a little ahead of the picture.
-- **60 fps games pass through unchanged:** there are no gaps to fill. Try one anyway with
-  [test mode](#only-have-60-fps-games-use-test-mode).
+- **60 fps games pass through unchanged at 60 fps:** there are no gaps to fill. At 90 or 120 fps, **Frame
+  generation for 60 fps games** (off by default, Experimental) draws one new frame for each of the game's. To see how
+  close the AI frames come to real ones, use [test mode](#only-have-60-fps-games-use-test-mode).
 - **Games between 40 and 60 fps** stutter over a 60 Hz stream. **Even out 40-60 fps** (on by default, Experimental)
   spaces their frames evenly, for about one frame (17 ms) more delay.
 - **30 fps games that dip below 30** freeze for a moment and jump at each dip. **Dip smoothing** (off by default,

@@ -115,11 +115,12 @@ NOTE_S = 12.0  # how long a source's note shows (chiaki-ng's stream settings: fr
 SIMULATE_OFF = "Simulate turned off: this game is at about {g} fps already, and Simulate halved that"
 
 
-def rate_advice(game_fps: float | None, test: bool, even: bool = False) -> str:
+def rate_advice(game_fps: float | None, test: bool, even: bool = False, fill60: bool = False) -> str:
     """One line for someone whose game isn't at the rate that's needed, or "" when it is (or it isn't known yet).
     test: "Simulate a 30 fps game" is on, which needs a game at a steady 60 fps. Otherwise frame generation, which
     fills a 30 fps game's gaps: a faster game's frames mostly pass through as they are, unless `even` (Even out
-    40-60 fps is on), which spaces a 40-60 fps game's frames evenly."""
+    40-60 fps is on), which spaces a 40-60 fps game's frames evenly, or `fill60` (90 or 120 fps output with Frame
+    generation for 60 fps games on), which draws frames between a 60 fps game's."""
     if game_fps is None:
         return ""
     g = round(game_fps)
@@ -129,7 +130,7 @@ def rate_advice(game_fps: float | None, test: bool, even: bool = False) -> str:
         if g <= 38:
             return f"Simulate is for 60 fps games. This one is at {g} fps already: turn Simulate off (menu: M)"
         return f"Simulate needs a steady 60 fps game. This one is at about {g}, so quality isn't measured"
-    if g <= 38 or (even and g <= 56):
+    if g <= 38 or (even and g <= 56) or (fill60 and g >= 55):
         return ""
     if g >= 55:
         return f"Game at {g} fps: no gaps to fill. Frame generation is for 30 fps modes (Quality/Fidelity)"
@@ -183,6 +184,7 @@ class Stats:
     uneven_fps: list = field(default_factory=list)
     uneven_waits: int = 0
     dip_ticks: int = 0  # Dip smoothing: ticks played with frames timed as they arrived (waits count above)
+    fast_ticks: int = 0  # a 60 fps game at 90 or 120 fps output: ticks played with frames drawn between its frames
     # Time between the game's new frames as they reached SmoovPlay (stamped as they came off the stream, card or
     # window, before any processing): late frames and bunches point at the network or the capture (arrival_line)
     new_gaps_ms: list = field(default_factory=list)
@@ -231,6 +233,8 @@ class Stats:
                          f"ticks, {self.uneven_waits} output frames waited for a late frame")
         if self.dip_ticks:
             lines.append(f"dip timing (a 30 fps game dipping below it): {self.dip_ticks} ticks")
+        if self.fast_ticks:
+            lines.append(f"60 fps game, frames drawn between its frames: {self.fast_ticks} ticks")
         if self.private:
             if self.dedup:
                 lines.append(f"dedup vs truth: {dict(self.dedup)}")
@@ -462,6 +466,7 @@ class Pipeline:
         # Both start afresh when interpolation is toggled: a new timeline numbers its frames from 0 again, so a
         # slot still holding an old id could pass for a new frame and pair it with a picture from before.
         timeline, timed, in_slot = FrameTimeline(), False, [-1, -1]
+        fast60 = False  # timed because the game is at 60 fps and the output faster (FrameTimeline.fast)
         # A 30 fps game dipping below 30 (Dip smoothing): its frames timed as they arrive, on the same
         # timeline. dipping: the setting is on and DipWatch says the game is dipping now.
         dip_watch, dipping = DipWatch(), False
@@ -498,7 +503,7 @@ class Pipeline:
             testing = settings is not None and settings.simulate_30
             if settings is not None and settings.overlay_style == "minimal":
                 return mini_text(g, s, proc, shown, skipped, testing)
-            rates = (f"game {g:.0f} fps{' evened out' if timed else ''}, showing {s:.0f}"
+            rates = (f"game {g:.0f} fps{' evened out' if timed and not fast60 else ''}, showing {s:.0f}"
                      if g is not None and s is not None else "")
             if not enabled:
                 text = f"{label}  INTERP OFF" + (f"  {rates}" if rates else "")
@@ -708,6 +713,10 @@ class Pipeline:
                 # interpolation was off, so it held frames from before; it starts afresh at the toggle now).
                 timed = bool(timeline.frames) and (dipping or (timeline.uneven and sink is not None and gt_fn is None
                                                                and (settings is None or getattr(settings, "even_out", True))))
+                # A 60 fps game at 90 or 120 fps output: frames between its frames, on the same timeline
+                fast60 = (not timed and timeline.fast and hz > 60 and sink is not None and gt_fn is None
+                          and settings is not None and getattr(settings, "fill_60", False))
+                timed = timed or (bool(timeline.frames) and fast60)
                 if timed != was_timed:
                     if timed and dipping:
                         unshown = None
@@ -716,6 +725,14 @@ class Pipeline:
                             toasted.add("dips")
                             sink.toast("Game dipping below 30 fps: SmoovPlay is spacing its frames by when they "
                                        "arrived (Dip smoothing)", 6.0)
+                    elif timed and fast60:
+                        unshown = None
+                        print(f"[pipeline] game at about {timeline.fps()} fps: drawing frames between its frames "
+                              f"for {hz} fps")
+                        if hasattr(sink, "toast") and "fast" not in toasted:
+                            toasted.add("fast")
+                            sink.toast(f"Game at about {timeline.fps()} fps: SmoovPlay is drawing frames between its "
+                                       f"frames for {hz} fps (Frame generation for 60 fps games)", 6.0)
                     elif timed:
                         unshown = None
                         print(f"[pipeline] game at about {timeline.fps()} fps: evening out its frames")
@@ -734,6 +751,8 @@ class Pipeline:
                 if timed:
                     if dipping:
                         st.dip_ticks += 1
+                    elif fast60:
+                        st.fast_ticks += 1
                     else:
                         st.uneven_ticks += 1
                         if is_new:
@@ -823,7 +842,8 @@ class Pipeline:
                         print(f"[pipeline] {said}")
                         if hasattr(sink, "toast"):
                             sink.toast(said, 8.0)
-                    advice = rate_advice(game_fps, test, even) if enabled or test else ""
+                    fill60 = hz > 60 and settings is not None and getattr(settings, "fill_60", False)
+                    advice = rate_advice(game_fps, test, even, fill60) if enabled or test else ""
                     if not advice:
                         off_since, note = None, ""
                     else:
