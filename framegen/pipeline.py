@@ -113,6 +113,7 @@ class ShownRate:
 
 # How long the game has to stay off the rate that's needed before the overlay says so, and before the one-off message
 RATE_NOTE_S, RATE_TOAST_S = 3.0, 10.0
+NOTE_S = 12.0  # how long a source's note shows (chiaki-ng's stream settings: framegen/streamquality.py)
 # Said when "Simulate a 30 fps game" goes off by itself: the game was at 30 fps already, and Simulate halved it
 SIMULATE_OFF = "Simulate turned off: this game is at about {g} fps already, and Simulate halved that"
 
@@ -818,6 +819,9 @@ class Pipeline:
             cmd = None
             if sink is not None:
                 if t_ready >= ov_next:
+                    if remote is not None and hasattr(remote, "take_notes") and hasattr(sink, "note"):
+                        for note in remote.take_notes():  # the source logged it already
+                            sink.note(note, NOTE_S)
                     test = settings is not None and settings.simulate_30
                     even = sink is not None and (settings is None or getattr(settings, "even_out", True))
                     game_fps = game_rate.fps()

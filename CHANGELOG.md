@@ -1,5 +1,47 @@
 # Changelog
 
+## 0.3.15
+
+**Picture**
+- **Sharpening for every upscaler, and with none** ([#58](https://github.com/smoovplay/smoovplay/issues/58)). A new
+  Sharpening setting, from Off and Minimal to Max, sharpens the picture after AMD FSR 1, NVIDIA RTX VSR or bilinear,
+  or with no upscaler at all, like a capture card at your screen's size. It's AMD's RCAS, the sharpening FSR 1 already
+  had, and costs under 0.1 ms a frame. It takes over FSR sharpening: your level carries over and, until you change it,
+  still applies only while FSR 1 enlarges the picture, so nothing looks different after updating. With Looks in clips
+  on, saved clips are sharpened too. Thanks to [@Cyprella](https://github.com/Cyprella) for asking,
+  [@botto854](https://github.com/botto854) for the capture card case, and [@noveblue53](https://github.com/noveblue53),
+  whose [#69](https://github.com/smoovplay/smoovplay/pull/69) tried RCAS after RTX VSR first!
+- **A message when chiaki-ng's stream holds the picture back.** SmoovPlay can only work with the stream chiaki-ng
+  gets from the PS5, and chiaki-ng's own Stream settings decide it. When the stream is H.264 or under 1080p, or
+  hasn't got past 20 Mbps in its first 3 minutes, a message on the picture says what to change in chiaki-ng.
+  Changing Resolution there quietly puts Bitrate back to automatic, 15 Mbps at 1080p, which looks blurry and
+  blocky in busy scenes. The log now ends with the stream's bitrate too, so Copy diagnostics shows it.
+- **Fixed:** the message about an HDR codec named chiaki-ng's Video settings. The codec is in its Stream settings.
+
+**HDR** (Experimental)
+- **HDR Auto** ([#8](https://github.com/smoovplay/smoovplay/pull/8)). HDR has a new Auto choice, and Off is still the
+  default. With Use HDR on in Windows for the screen SmoovPlay plays on, and an NVIDIA card, Auto switches chiaki-ng's
+  PS5 codec from H.265 to H.265 HDR and keeps the PS5's HDR all the way to your screen. On a screen without HDR, an
+  HDR stream is fitted to it and chiaki-ng's codec is left alone. H.264 is never changed on Auto. Both On choices now
+  set chiaki-ng to H.265 HDR too, since HDR needs it. Off leaves chiaki-ng's codec as it is: if it's on H.265 HDR,
+  pick another codec in chiaki-ng's Stream settings, or the picture looks washed out. The log also says when a
+  stream's frames carry no colour tags. Thanks to [@Vadko](https://github.com/Vadko), who also played a real PS5 HDR
+  stream with it on an HDR monitor!
+
+**Display**
+- **Choose the monitor** ([#50](https://github.com/smoovplay/smoovplay/pull/50)). With more than one display, a new
+  Monitor setting picks the screen SmoovPlay opens on, and Auto-detect, the HDR check and the launcher's Display check
+  use that screen too. F still goes fullscreen on whichever screen the window is on. Thanks to
+  [@ixam1](https://github.com/ixam1)!
+
+**Diagnostics**
+- **No more "nanobind: leaked" lines** at the end of Copy diagnostics after a session with NVIDIA VFG or RTX VSR.
+  NVIDIA's effects are now freed when a session ends or restarts.
+
+**For contributors**
+- **Every pull request is tested on Windows too**, beside macOS, on GitHub's own machines (the tests that don't need a
+  graphics card; the GPU checks still run on our PC before each release).
+
 ## 0.3.14
 
 **Capture card** (Experimental)

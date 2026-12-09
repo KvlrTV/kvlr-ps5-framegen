@@ -76,11 +76,11 @@ There's nothing to install on the console, and it's free and open source.
 | **PS5**, over Remote Play | **Tested** with real games, including ones locked at 30 fps like Gotham Knights. The recommended way. |
 | **NVIDIA GeForce RTX 30, 40 and 50 series** | **Tested** on an RTX 4070 Ti SUPER (Windows 10), and by a contributor on an RTX 5070 Ti (Windows 11). Players report it working on others, from an RTX 4060 laptop to an RTX 5080. On an RTX 2080 Ti, 60 fps only just keeps up, at Half motion detail. |
 | **Any console over HDMI**, through a capture card | *Experimental.* Players report it working with Elgato's HD60 X, Neo, 4K S and Cam Link 4K, AVerMedia's Live Gamer 4K (GC573) and a cheap USB stick. 0.3.14 fixes a crash at start on some cards, cards that refused SmoovPlay's frame rate, and the delay that built up at 4K. |
-| **HDR** from a PS5 | *Experimental.* A contributor has played a real PS5 HDR stream with HDR all the way to an HDR monitor. Since 0.3.2, fullscreen keeps Windows' HDR on. |
+| **HDR** from a PS5 | *Experimental.* A contributor has played a real PS5 HDR stream with HDR all the way to an HDR monitor. Since 0.3.2, fullscreen keeps Windows' HDR on. The HDR setting's Auto turns it on by itself when Windows' HDR is on (not the default yet). |
 | **Xbox and other streaming apps**, by capturing the app's window | *Experimental.* Players have played real Xbox streams through the Xbox app, on NVIDIA and AMD cards. 0.3.11 fixes a freeze ("Python is not responding") that cut many of those sessions short. |
 | **AMD Radeon and Intel Arc**, through DirectML | *Experimental.* The same frames, more slowly, so 60 fps is the place to start. Players have played on Radeon cards, including the RX 9070 XT. Intel Arc isn't tested yet. |
 
-**How it's checked:** each release passes SmoovPlay's automated tests (458 for 0.3.14, with a stand-in PS5 stream,
+**How it's checked:** each release passes SmoovPlay's automated tests (517 for 0.3.15, with a stand-in PS5 stream,
 stand-in capture cards and stand-in HDR frames) and installs as an update over the previous version before it ships.
 Real-hardware results come from the developer's PC, contributors and player reports, and the table says which. The
 comparison clips are labelled simulated (a recording played as a stream) or live (captured from real play).
@@ -198,11 +198,15 @@ The timeline shows 90 fps. At 60 fps there's one AI frame between each pair of r
   frames, and players report it running well on an RTX 5080, but no 120 fps clip or live measurement is
   published yet.
 - **1080p.** Remote Play arrives at 1080p, so the picture is a little softer than HDMI straight from the console.
-- **HDR** (*Experimental*, Settings → HDR, off by default). For a PS5 streaming in HDR: pick the H.265 HDR codec in
-  chiaki-ng, then turn HDR on. **On, shown in SDR** gives the stream its real colours on any monitor. **On, HDR
-  output** keeps it HDR all the way to a monitor with Windows' HDR on, with Looks and RTX VSR off. A contributor has
-  played a real PS5 HDR stream this way on an HDR monitor, and since 0.3.2 fullscreen keeps Windows' HDR on instead
-  of switching the display to SDR. Instant replay clips are saved in SDR either way.
+  For the sharpest stream, set chiaki-ng to 1080p and H.265 with a high Bitrate (see the FAQ).
+- **HDR** (*Experimental*, Settings → HDR, **Off** by default). **Auto** turns it on by itself: with **Use HDR** on
+  in Windows' display settings, it switches chiaki-ng from H.265 to its H.265 HDR codec (H.264 is left alone) and
+  keeps a PS5's HDR all the way to your monitor, with Looks and RTX VSR off. Turn on HDR on the PS5 too (Settings →
+  Screen and Video → Video Output → HDR). On a display without HDR, an HDR stream is fitted to it, and chiaki-ng's
+  codec is left as it is. **On, shown in SDR** always fits HDR to the monitor. **Off** leaves HDR and chiaki-ng's
+  codec alone: if Auto or On set it to H.265 HDR, pick another codec in chiaki-ng, or the picture looks washed out.
+  A contributor has played a real PS5 HDR stream on an HDR monitor, and since 0.3.2 fullscreen keeps Windows' HDR on
+  instead of switching the display to SDR. Instant replay clips are saved in SDR either way.
 - **A game locked at 30 fps looks uneven?** Set Settings → Smoothness → **Game frame rate** to **30 fps**. On Auto,
   SmoovPlay works the rate out from the stream as it plays. Since 0.3.4 it goes by the picture and rarely misreads a
   30 fps game over a wired connection, but a still or dark scene can still fool it.
@@ -251,6 +255,15 @@ frames came to the real ones. **Copy results** puts the full report on the clipb
 No. Nothing is installed on the console. Your PC receives the Remote Play stream the way Sony's own Remote Play app
 does, through chiaki-ng, a free, unofficial Remote Play app. You sign in to PSN once in chiaki-ng to register the
 console, as you would in Sony's app.
+</details>
+
+<details>
+<summary><b>The picture looks blurry or blocky</b></summary>
+
+Check chiaki-ng's own Stream settings, which decide the stream SmoovPlay gets from the PS5: **Resolution** 1080p,
+**Codec** H.265, and a **Bitrate** above automatic (15 Mbps at 1080p), such as 50000 on a wired network. Changing
+Resolution there puts Bitrate back to automatic. Then end the stream and connect again. Since 0.3.15, SmoovPlay
+says so on the picture when the stream is H.264 or under 1080p, or hasn't got past 20 Mbps in its first 3 minutes.
 </details>
 
 <details>

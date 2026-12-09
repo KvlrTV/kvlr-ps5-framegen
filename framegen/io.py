@@ -718,6 +718,8 @@ class GLWindowSink:
         self._menu_top = None  # (GL y of the menu's top, the picture's (y0, height) it was placed in) while it's open
         self._menu_state = self._toast_state = None
         self._toast_text, self._toast_until = "M: menu    F: fullscreen    Esc: quit", time.perf_counter() + 8.0
+        self._notes: list[tuple[str, float]] = []  # note(): messages waiting their turn
+        self._note_now: tuple[str, float] | None = None  # the note showing, if a message is one
         self._waited = -1  # wait(): the whole second the "no picture" note last said (-1: no wait going on)
         self._unwatch = st.watch(self._apply)
         self._overlay_at, self._overlay_check = None, 0.0
@@ -1266,8 +1268,25 @@ class GLWindowSink:
         _say_if_slow("borderless fullscreen " + ("on" if on else "off"), t0)
 
     def toast(self, text: str, seconds: float = 2.0) -> None:
-        """A short message in the top-right corner."""
-        self._toast_text, self._toast_until = text, time.perf_counter() + seconds
+        """A short message in the top-right corner. One that replaces a note brings the note back after it."""
+        now = time.perf_counter()
+        if self._note_now is not None and now < self._toast_until and text != self._note_now[0]:
+            self._notes.insert(0, self._note_now)
+        self._note_now = None
+        self._toast_text, self._toast_until = text, now + seconds
+
+    def note(self, text: str, seconds: float = 12.0) -> None:
+        """A message that waits its turn: it shows once the message showing has gone and the menu is closed, and
+        comes back if another message replaces it. For advice that matters, such as chiaki-ng's stream settings
+        (framegen/streamquality.py)."""
+        self._notes.append((text, seconds))
+
+    def _next_note(self) -> None:
+        """The next note, once no message is showing (with the menu closed: _draw_ui)."""
+        if self._notes and time.perf_counter() >= self._toast_until:
+            note = self._notes.pop(0)
+            self.toast(*note)
+            self._note_now = note
 
     _NAV = {"UP": "up", "DOWN": "down", "LEFT": "left", "RIGHT": "right", "ENTER": "enter", "KP_ENTER": "enter",
             "BACKSPACE": "back", "ESCAPE": "back"}  # Esc: back a page, and on the main page it closes the menu
@@ -1350,6 +1369,7 @@ class GLWindowSink:
         ui = max(0.5, dh / 1080)
         if not self.menu.open:
             self._menu_top = None
+            self._next_note()
         if self.menu.open:
             state = (self.menu.state(), round(ui, 3))
             if state != self._menu_state:
@@ -1880,6 +1900,11 @@ class MultiSink:
         for s in self.sinks:
             if hasattr(s, "toast"):
                 s.toast(text, seconds)
+
+    def note(self, text: str, seconds: float = 12.0) -> None:
+        for s in self.sinks:
+            if hasattr(s, "note"):
+                s.note(text, seconds)
 
     def close(self) -> None:
         for s in self.sinks:

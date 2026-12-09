@@ -25,6 +25,7 @@ import sys
 import tempfile
 import threading
 import time
+from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -32,6 +33,7 @@ import numpy as np
 
 from .io import Tick
 from .streamcheck import StreamCheck
+from .streamquality import BITRATE_NOTE, BitrateWatch, one_line, start_note
 from .sync import CAPTURE_LOCK
 from .tapsys import Signal, open_map, qpc, qpc_freq
 
@@ -509,6 +511,10 @@ class ChiakiSource:
         self.hdr_stream = h.codec == 2  # chiaki-ng's H.265 HDR codec: 10-bit HDR10 from the PS5
         self.convert = None  # set_hdr(): a framegen.hdr.StreamConverter, when SmoovPlay's HDR setting is on
         self._hdr_told = False
+        # What to change in chiaki-ng for a better stream (framegen/streamquality.py): logged, and shown on the
+        # video window through take_notes(). Not for another app's tap, which has its own settings.
+        self.notes: deque[str] = deque()
+        self.rate = BitrateWatch()
         self.q: queue.Queue = queue.Queue(maxsize=3)
         self.dropped = 0  # decoded frames dropped because the pipeline fell behind
         self.skipped = 0  # stream frames never decoded (ring overrun or waiting for a keyframe)
@@ -599,6 +605,9 @@ class ChiakiSource:
                         self._ask_idr()
                 self._no_header = late and not params
                 t_join, told = time.perf_counter(), False
+                if not self.app:
+                    self.rate = BitrateWatch()
+                    self._note(start_note(h.codec, h.width, h.height))
             going = self._go.is_set()
             if going and dec is None:
                 if self.decoder_kind == "cuda" and not on_gpu:
@@ -683,6 +692,8 @@ class ChiakiSource:
                 continue
             decoded = True
             size_new = sizes.update(len(p.data), key)
+            if not self.app and self.rate.add(p.t_arrival, len(p.data)):
+                self._note(BITRATE_NOTE)
             damaged = bool(p.frames_lost > 0 or p.recovered or p.truncated or damaged_left > 0)
             for img in images:
                 decode_ms = (time.perf_counter() - t) * 1000
@@ -703,6 +714,19 @@ class ChiakiSource:
                     self.q.put_nowait(tick)
             damaged_left = max(0, damaged_left - 1)
 
+    def _note(self, note: str) -> None:
+        if note:
+            print(f"{self.tag} {one_line(note)}")
+            self.notes.append(note)
+
+    def take_notes(self) -> list[str]:
+        """Advice about chiaki-ng's stream that hasn't been shown yet, each piece once (the pipeline puts it on the
+        video window)."""
+        out = []
+        while self.notes:
+            out.append(self.notes.popleft())
+        return out
+
     def _image(self, fr):
         if self.convert is not None:
             img = self.convert(fr)
@@ -721,7 +745,7 @@ class ChiakiSource:
             if self.hdr_stream and why:
                 print(f"{self.tag} WARNING: this stream is HDR, but {why}, so its colours look washed out. "
                       + ("Have the app send it without HDR." if self.app else
-                         "Pick a codec without HDR in chiaki-ng's Video settings."))
+                         "Pick a codec without HDR in chiaki-ng's Stream settings."))
             elif self.hdr_stream:
                 print(f"{self.tag} WARNING: this stream is HDR, and HDR is off in SmoovPlay's settings, so its colours "
                       "look washed out. Turn on HDR in SmoovPlay's Settings (Picture), or "
@@ -861,5 +885,7 @@ class ChiakiSource:
             self.sound.close()
         except (BufferError, ValueError):  # still being read: it goes with the process
             pass
+        if not self.app and (rate := self.rate.summary()):
+            print(f"{self.tag} stream bitrate: {rate}")
         print(f"{self.tag} decoded frames dropped: {self.dropped}, stream frames skipped: {self.skipped}, "
               f"keyframe requests: {self.idr_requests}")
