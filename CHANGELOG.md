@@ -11,6 +11,17 @@
 - **Instant replay keeps up at 90 fps.** Its encoder may now hold 3 frames instead of finishing each one before
   taking the next, so it never drops frames from a clip with the faster pipeline above. A saved clip ends 3 frames
   (33 ms) sooner. With instant replay on, the delay above is 38.5 ms and 88% of the extra frames are shown.
+- **Frame generation for 60 fps games** ([#96](https://github.com/smoovplay/smoovplay/pull/96), Experimental).
+  A game that already runs at 60 fps used to get no AI frames, even at 90 or 120 fps output. With this new
+  Smoothness setting on, SmoovPlay draws frames between its frames: one between each pair at 120 fps, and two of
+  every three frames shown at 90. It adds about 15 ms of delay at 120 fps (a delay test on an RTX 4090). Off by
+  default, and Off leaves everything as it was. Thanks to [@FocusedSG](https://github.com/FocusedSG)!
+
+**Display**
+- **Hide cursor** ([#95](https://github.com/smoovplay/smoovplay/pull/95)). A new Display setting, Off by default,
+  hides the mouse pointer while it's over the video, so it doesn't sit on the picture. It comes back as soon as it
+  leaves the video window. Not with app window capture, where the pointer is the app's own. Thanks to
+  [@FocusedSG](https://github.com/FocusedSG)!
 
 **Capture card** (Experimental)
 - **A per-frame log for capture cards** ([#80](https://github.com/smoovplay/smoovplay/issues/80)). Capture card

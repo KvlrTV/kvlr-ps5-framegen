@@ -80,7 +80,7 @@ There's nothing to install on the console, and it's free and open source.
 | **Xbox and other streaming apps**, by capturing the app's window | *Experimental.* Players have played real Xbox streams through the Xbox app, on NVIDIA and AMD cards. 0.3.11 fixes a freeze ("Python is not responding") that cut many of those sessions short. |
 | **AMD Radeon and Intel Arc**, through DirectML | *Experimental.* The same frames, more slowly, so 60 fps is the place to start. Players have played on Radeon cards, including the RX 9070 XT. Intel Arc isn't tested yet. |
 
-**How it's checked:** each release passes SmoovPlay's automated tests (525 for 0.3.16, with a stand-in PS5 stream,
+**How it's checked:** each release passes SmoovPlay's automated tests (534 for 0.3.16, with a stand-in PS5 stream,
 stand-in capture cards and stand-in HDR frames) and installs as an update over the previous version before it ships.
 Real-hardware results come from the developer's PC, contributors and player reports, and the table says which. The
 comparison clips are labelled simulated (a recording played as a stream) or live (captured from real play).
