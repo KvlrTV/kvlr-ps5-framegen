@@ -177,3 +177,82 @@ def test_the_pipeline_shows_even_motion(hz):
     st2 = p2.run(_stream(_game_times(45, ticks), ticks), sink2, label="RIFE",
                  settings=Settings({"hz": 60, "even_out": False}))
     assert st2.uneven_ticks == 0 and np.abs(np.diff(sink2.values[-100:]) - 1).max() > 0.3
+
+
+# ---- a 60 fps game at 90 and 120 fps output (FrameTimeline.fast)
+def _play_fast(arr, ticks, hz, allowed=True):
+    tl = FrameTimeline()
+    tl.set_fast_allowed(allowed)
+    pos, interps = [], 0
+    for n in range(ticks):
+        tl.tick(n in arr, frame=arr.get(n), t_arrival=n)
+        if tl.fast:
+            for phi in tl.slots(hz):
+                p = tl.place(phi)
+                interps += p.b is not None
+                pos.append(p.a.frame if p.b is None else p.a.frame + p.t * (p.b.frame - p.a.frame))
+    return np.array(pos), interps, tl
+
+
+@pytest.mark.parametrize("hz", [90, 120])
+def test_a_60_fps_game_gets_even_frames_between_its_own(hz):
+    pos, interps, tl = _play_fast({n: float(n) for n in range(600)}, 600, hz)
+    assert tl.fast and not tl.uneven and tl.delay == 0.0
+    assert np.abs(np.diff(pos) - 60 / hz).max() < 1e-6
+    # Where an output frame lands on a game frame it's shown as it is (every other one at 120, every third at 90);
+    # the rest are drawn: one AI frame per game frame at either rate.
+    assert abs(interps / len(pos) * hz / 60 - 1) < 0.01
+
+
+def test_with_the_setting_off_a_60_fps_game_is_timed_as_before():
+    """Off (or at 60 fps output), the timeline never looks for a 60 fps game, so the delay keeps its margin and Even
+    out 40-60 fps times a game at 57 or 58 fps as it did before the setting existed."""
+    for fps in (57.5, 60):
+        _, _, tl = _play_fast(_game_times(fps, 600, phase=0.0), 600, 120, allowed=False)
+        assert not tl.fast and tl.delay > 0.04
+    tl = _play_fast({n: float(n) for n in range(600)}, 600, 120)[2]
+    assert tl.fast
+    tl.set_fast_allowed(False)  # turned off mid-game
+    assert not tl.fast
+
+
+def test_30_and_45_fps_games_dont_count_as_60():
+    for fps in (30, 45):
+        _, _, tl = _play_fast(_game_times(fps, 600, phase=0.0), 600, 120)
+        assert not tl.fast
+
+
+def test_a_hitch_in_a_60_fps_game_waits_then_carries_on():
+    arr = {n: float(n) for n in range(600) if n not in (300, 301)}  # two frames lost
+    pos, _, tl = _play_fast(arr, 600, 120)
+    assert tl.fast and np.all(np.diff(pos) >= -1e-9)  # never back in time
+    assert np.abs(np.diff(pos[-60:]) - 0.5).max() < 0.05  # and even again after
+
+
+def _fast_run(hz, **settings):
+    p = _pipeline()
+    p.interp = _BlendInterp()
+    p._out_pinned = torch.empty((8, 8, 3))
+    p._out_np = p._out_pinned.numpy()
+    sink = _Sink()
+    ticks = 300
+    st = p.run(_stream({n: float(n) for n in range(ticks)}, ticks), sink, label="RIFE",
+               settings=Settings({"hz": hz, **settings}))
+    return st, sink
+
+
+@pytest.mark.parametrize("hz", [90, 120])
+def test_the_pipeline_draws_frames_between_a_60_fps_games(hz):
+    st, sink = _fast_run(hz, fill_60=True)
+    assert st.fast_ticks > 150 and st.uneven_ticks == 0
+    v = np.array(sink.values[-int(st.fast_ticks * hz / 60) + 30:])
+    assert np.abs(np.diff(v) - 60 / hz).max() < 1e-3, np.diff(v)
+    assert any("60 fps games" in t for t in sink.toasts)
+
+
+@pytest.mark.parametrize("hz,settings", [(120, {}), (60, {"fill_60": True})])
+def test_a_60_fps_game_passes_through_when_off_or_at_60(hz, settings):
+    """Off by default, and at 60 fps output there are no gaps to fill."""
+    st, sink = _fast_run(hz, **settings)
+    assert st.fast_ticks == 0
+    assert np.abs(np.diff(sink.values[-100:]) - 1).max() < 1e-6  # one game frame a tick, none drawn

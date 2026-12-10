@@ -80,7 +80,7 @@ There's nothing to install on the console, and it's free and open source.
 | **Xbox and other streaming apps**, by capturing the app's window | *Experimental.* Players have played real Xbox streams through the Xbox app, on NVIDIA and AMD cards. 0.3.11 fixes a freeze ("Python is not responding") that cut many of those sessions short. |
 | **AMD Radeon and Intel Arc**, through DirectML | *Experimental.* The same frames, more slowly, so 60 fps is the place to start. Players have played on Radeon cards, including the RX 9070 XT. Intel Arc isn't tested yet. |
 
-**How it's checked:** each release passes SmoovPlay's automated tests (517 for 0.3.15, with a stand-in PS5 stream,
+**How it's checked:** each release passes SmoovPlay's automated tests (534 for 0.3.16, with a stand-in PS5 stream,
 stand-in capture cards and stand-in HDR frames) and installs as an update over the previous version before it ships.
 Real-hardware results come from the developer's PC, contributors and player reports, and the table says which. The
 comparison clips are labelled simulated (a recording played as a stream) or live (captured from real play).
@@ -216,8 +216,9 @@ The timeline shows 90 fps. At 60 fps there's one AI frame between each pair of r
   a little. Press **I** to compare with frame generation off.
 - **Sound stays in step** with a PS5 or a capture card: it's held back by as long as the picture spends in
   SmoovPlay. Capturing an app's window, the app plays its own sound, which comes a little ahead of the picture.
-- **60 fps games pass through unchanged:** there are no gaps to fill. Try one anyway with
-  [test mode](#only-have-60-fps-games-use-test-mode).
+- **60 fps games pass through unchanged at 60 fps:** there are no gaps to fill. At 90 or 120 fps, **Frame
+  generation for 60 fps games** (off by default, Experimental) draws one new frame for each of the game's. To see how
+  close the AI frames come to real ones, use [test mode](#only-have-60-fps-games-use-test-mode).
 - **Games between 40 and 60 fps** stutter over a 60 Hz stream. **Even out 40-60 fps** (on by default, Experimental)
   spaces their frames evenly, for about one frame (17 ms) more delay.
 - **30 fps games that dip below 30** freeze for a moment and jump at each dip. **Dip smoothing** (off by default,

@@ -285,9 +285,16 @@ def _is_cuda(frame) -> bool:
     return getattr(frame, "is_cuda", False)
 
 
+def _on_gpu(frame) -> bool:
+    """A torch tensor on any GPU (CUDA, or Apple's "mps"), which numpy can't read until it's copied over."""
+    dev = getattr(frame, "device", None)
+    return dev is not None and getattr(dev, "type", "cpu") != "cpu"
+
+
 def _host(frame) -> np.ndarray:
-    """A frame as a numpy array (CUDA tensors are copied to the CPU)."""
-    return frame.cpu().numpy() if _is_cuda(frame) else frame
+    """A frame as a numpy array (GPU tensors are copied to the CPU). On a Mac the HDR converter leaves frames on
+    Apple's GPU, so this can't be CUDA-only: numpy raised on the first HDR frame."""
+    return frame.cpu().numpy() if _on_gpu(frame) else frame
 
 
 # Low delay (DXGI) is for windowed play. Fullscreen already skips the compositor's copy with the standard presentation,
@@ -730,6 +737,7 @@ class GLWindowSink:
         else:
             if st.fullscreen:
                 self._set_fullscreen(True)
+            self._show_cursor()
             self.take_focus()
 
     def take_focus(self) -> None:
@@ -824,6 +832,15 @@ class GLWindowSink:
         except Exception as e:  # noqa: BLE001 - only tidying up: the video goes on
             print(f"[display] {str(e)[:160]}")
             self.settle_hook = None
+
+    def _show_cursor(self) -> None:
+        """Settings "Hide cursor": the pointer hidden while it's over the video window (GLFW shows it again outside).
+        Not for window capture's overlay, which lets the mouse through to the app and its pointer."""
+        if self.overlay_of is not None:
+            return
+        glfw = self.glfw
+        glfw.set_input_mode(self.win, glfw.CURSOR,
+                            glfw.CURSOR_HIDDEN if self.settings.hide_cursor else glfw.CURSOR_NORMAL)
 
     def _on_mouse(self, win, x, y) -> None:
         """Moving the mouse over the video shows the keys for a moment (not over the menu or another message)."""
@@ -1054,6 +1071,8 @@ class GLWindowSink:
             return
         elif key == "vsync":
             glfw.swap_interval(1 if st.vsync else 0)
+        elif key == "hide_cursor":
+            self._show_cursor()
         elif key in ("look", "look_on"):
             if not self.menu.open:
                 self.toast(f"Look: {self.looks.name() if st.look_on else 'Off'}")

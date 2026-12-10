@@ -1,5 +1,45 @@
 # Changelog
 
+## 0.3.16
+
+**Smoother at 90 and 120 fps**
+- **Less delay, and more of the extra frames on screen** ([#79](https://github.com/smoovplay/smoovplay/pull/79)).
+  SmoovPlay no longer waits for the graphics card to finish each in-between frame before starting on the next, so
+  the card stays busy instead of idling between frames. On our stand-in PS5 stream at 90 fps (an RTX 4070 Ti SUPER,
+  RIFE), the delay from a frame arriving to it being on screen fell from 41.8 to 36.6 ms, and 93–96% of the extra
+  90 fps frames now reach the screen, up from 81%. Thanks to [@noveblue53](https://github.com/noveblue53)!
+- **Instant replay keeps up at 90 fps.** Its encoder may now hold 3 frames instead of finishing each one before
+  taking the next, so it never drops frames from a clip with the faster pipeline above. A saved clip ends 3 frames
+  (33 ms) sooner. With instant replay on, the delay above is 38.5 ms and 88% of the extra frames are shown.
+- **Frame generation for 60 fps games** ([#96](https://github.com/smoovplay/smoovplay/pull/96), Experimental).
+  A game that already runs at 60 fps used to get no AI frames, even at 90 or 120 fps output. With this new
+  Smoothness setting on, SmoovPlay draws frames between its frames: one between each pair at 120 fps, and two of
+  every three frames shown at 90. It adds about 15 ms of delay at 120 fps (a delay test on an RTX 4090). Off by
+  default, and Off leaves everything as it was. Thanks to [@FocusedSG](https://github.com/FocusedSG)!
+
+**Display**
+- **Hide cursor** ([#95](https://github.com/smoovplay/smoovplay/pull/95)). A new Display setting, Off by default,
+  hides the mouse pointer while it's over the video, so it doesn't sit on the picture. It comes back as soon as it
+  leaves the video window. Not with app window capture, where the pointer is the app's own. Thanks to
+  [@FocusedSG](https://github.com/FocusedSG)!
+
+**Capture card** (Experimental)
+- **A per-frame log for capture cards** ([#80](https://github.com/smoovplay/smoovplay/issues/80)). Capture card
+  sessions now write `frames-<time>.csv` beside the session log, as Remote Play sessions already did: when each
+  frame came from the card and how late, how long it took to convert and wait, what was dropped, and which extra
+  90/120 fps frames were shown or skipped. It shows whether slow frames come from the card, the PC or the pacing.
+
+**macOS** (Experimental, community-run)
+- **Play on a Mac** ([#66](https://github.com/smoovplay/smoovplay/pull/66)). On an Apple silicon Mac, run.py plays
+  PS5 Remote Play through chiaki-ng: RIFE runs on Apple's GPU, the stream is decoded by the Mac's own hardware
+  decoder, instant replay uses Apple's encoder, and the screen stays on while you play. HDR streams are shown in
+  SDR, and capture cards aren't tested on a Mac yet. See [docs/macos.md](docs/macos.md). Thanks to
+  [@gzimbric](https://github.com/gzimbric)!
+
+**Linux** (Experimental, community-run)
+- **The Monitor setting says what it does** ([#94](https://github.com/smoovplay/smoovplay/issues/94)). Off Windows
+  its hint no longer says "Windows' main display": it says picking another monitor works on Windows only, for now.
+
 ## 0.3.15
 
 **Picture**

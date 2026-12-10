@@ -118,11 +118,12 @@ NOTE_S = 12.0  # how long a source's note shows (chiaki-ng's stream settings: fr
 SIMULATE_OFF = "Simulate turned off: this game is at about {g} fps already, and Simulate halved that"
 
 
-def rate_advice(game_fps: float | None, test: bool, even: bool = False) -> str:
+def rate_advice(game_fps: float | None, test: bool, even: bool = False, fill60: bool = False) -> str:
     """One line for someone whose game isn't at the rate that's needed, or "" when it is (or it isn't known yet).
     test: "Simulate a 30 fps game" is on, which needs a game at a steady 60 fps. Otherwise frame generation, which
     fills a 30 fps game's gaps: a faster game's frames mostly pass through as they are, unless `even` (Even out
-    40-60 fps is on), which spaces a 40-60 fps game's frames evenly."""
+    40-60 fps is on), which spaces a 40-60 fps game's frames evenly, or `fill60` (90 or 120 fps output with Frame
+    generation for 60 fps games on), which draws frames between a 60 fps game's."""
     if game_fps is None:
         return ""
     g = round(game_fps)
@@ -132,7 +133,7 @@ def rate_advice(game_fps: float | None, test: bool, even: bool = False) -> str:
         if g <= 38:
             return f"Simulate is for 60 fps games. This one is at {g} fps already: turn Simulate off (menu: M)"
         return f"Simulate needs a steady 60 fps game. This one is at about {g}, so quality isn't measured"
-    if g <= 38 or (even and g <= 56):
+    if g <= 38 or (even and g <= 56) or (fill60 and g >= 55):
         return ""
     if g >= 55:
         return f"Game at {g} fps: no gaps to fill. Frame generation is for 30 fps modes (Quality/Fidelity)"
@@ -143,6 +144,7 @@ def rate_advice(game_fps: float | None, test: bool, even: bool = False) -> str:
 class Stats:
     proc_interp_ms: list[float] = field(default_factory=list)  # tick processing when we interpolate
     proc_other_ms: list[float] = field(default_factory=list)  # tick processing otherwise
+    gpu_interp_ms: list[float] = field(default_factory=list)  # GPU interpolation time (CUDA events, gpu_out)
     sink_ms: list[float] = field(default_factory=list)  # time spent in display/encode
     queue_ms: list[float] = field(default_factory=list)  # arrival -> processing starts (backlog)
     score_ms: list[float] = field(default_factory=list)  # --score, done after the frame is shown
@@ -185,6 +187,7 @@ class Stats:
     uneven_fps: list = field(default_factory=list)
     uneven_waits: int = 0
     dip_ticks: int = 0  # Dip smoothing: ticks played with frames timed as they arrived (waits count above)
+    fast_ticks: int = 0  # a 60 fps game at 90 or 120 fps output: ticks played with frames drawn between its frames
     # Time between the game's new frames as they reached SmoovPlay (stamped as they came off the stream, card or
     # window, before any processing): late frames and bunches point at the network or the capture (arrival_line)
     new_gaps_ms: list = field(default_factory=list)
@@ -233,6 +236,8 @@ class Stats:
                          f"ticks, {self.uneven_waits} output frames waited for a late frame")
         if self.dip_ticks:
             lines.append(f"dip timing (a 30 fps game dipping below it): {self.dip_ticks} ticks")
+        if self.fast_ticks:
+            lines.append(f"60 fps game, frames drawn between its frames: {self.fast_ticks} ticks")
         if self.private:
             if self.dedup:
                 lines.append(f"dedup vs truth: {dict(self.dedup)}")
@@ -240,6 +245,7 @@ class Stats:
         lines += self.delay_tests
         lines[0] += f"  ({n / max(self.wall_s, 1e-9):.1f} ticks/s)"
         rows = (("processing, interp ticks", self.proc_interp_ms), ("processing, other ticks", self.proc_other_ms),
+                ("GPU interp (CUDA events)", self.gpu_interp_ms),
                 ("display/encode", self.sink_ms), ("scoring, after display", self.score_ms),
                 ("queueing (backlog)", self.queue_ms),
                 ("real frame arrival->presented", self.real_delay_ms))
@@ -421,6 +427,31 @@ class Pipeline:
         # A sink that takes CUDA tensors (the GL window with CUDA-GL interop) gets generated frames without a
         # GPU->CPU->GPU round trip; otherwise they're downloaded into pinned memory as before.
         gpu_out = bool(getattr(sink, "gpu", False))
+        cuda_timing = gpu_out and torch.cuda.is_available() and str(getattr(it, "device", "cpu")).startswith("cuda")
+        event_pool: deque[tuple[torch.cuda.Event, torch.cuda.Event]] = deque()
+        pending_gpu_events: deque[tuple[torch.cuda.Event, torch.cuda.Event]] = deque()
+
+        def drain_gpu_events(sync: bool = False) -> None:
+            if sync and pending_gpu_events:
+                pending_gpu_events[-1][1].synchronize()
+            while pending_gpu_events and (sync or pending_gpu_events[0][1].query()):
+                ev_s, ev_e = pending_gpu_events.popleft()
+                st.gpu_interp_ms.append(float(ev_s.elapsed_time(ev_e)))
+                event_pool.append((ev_s, ev_e))
+
+        def interp_timed(s: int, t: float) -> torch.Tensor:
+            if not cuda_timing:
+                return it.interpolate(s, t)
+            ev_s, ev_e = event_pool.popleft() if event_pool else (
+                torch.cuda.Event(enable_timing=True),
+                torch.cuda.Event(enable_timing=True),
+            )
+            ev_s.record()
+            res = it.interpolate(s, t)
+            ev_e.record()
+            pending_gpu_events.append((ev_s, ev_e))
+            return res
+
         last_proc = 0.0
         unshown: float | None = None  # arrival time of the newest real frame not yet presented as itself
         t_start = time.perf_counter()
@@ -438,6 +469,7 @@ class Pipeline:
         # Both start afresh when interpolation is toggled: a new timeline numbers its frames from 0 again, so a
         # slot still holding an old id could pass for a new frame and pair it with a picture from before.
         timeline, timed, in_slot = FrameTimeline(), False, [-1, -1]
+        fast60 = False  # timed because the game is at 60 fps and the output faster (FrameTimeline.fast)
         # A 30 fps game dipping below 30 (Dip smoothing): its frames timed as they arrive, on the same
         # timeline. dipping: the setting is on and DipWatch says the game is dipping now.
         dip_watch, dipping = DipWatch(), False
@@ -476,7 +508,7 @@ class Pipeline:
             testing = settings is not None and settings.simulate_30
             if settings is not None and settings.overlay_style == "minimal":
                 return mini_text(g, s, proc, shown, skipped, testing)
-            rates = (f"game {g:.0f} fps{' evened out' if timed else ''}, showing {s:.0f}"
+            rates = (f"game {g:.0f} fps{' evened out' if timed and not fast60 else ''}, showing {s:.0f}"
                      if g is not None and s is not None else "")
             if not enabled:
                 text = f"{label}  INTERP OFF" + (f"  {rates}" if rates else "")
@@ -568,6 +600,8 @@ class Pipeline:
                         it.set_steady(STEADY_HUD_THRESHOLD if steady else 0.0)
                     print(f"[pipeline] steady HUD {'ON' if steady else 'OFF'}")
             t0 = time.perf_counter()
+            extra0 = (st.quarter_shown, st.quarter_skipped)  # (for the frame log: this tick's extra frames)
+            drain_gpu_events(sync=False)
             st.queue_ms.append((t0 - tick.t_arrival) * 1000)
             if torch.is_tensor(tick.frame):  # already on the GPU (hardware decoder)
                 it.load(tick.frame)
@@ -675,7 +709,7 @@ class Pipeline:
                 if not extra_ok:
                     st.quarter_skipped += 1
                     return False
-                early_cmd = present(self._generated(it.interpolate(slot, t), gpu_out), ov_text)
+                early_cmd = present(self._generated(interp_timed(slot, t), gpu_out), ov_text)
                 st.quarter_shown += 1
                 return True
 
@@ -708,6 +742,9 @@ class Pipeline:
                 is_cut = is_new and (cuts.update(diff.mean_diff, diff.cut) | tick.damaged)
                 action = sched.step(is_new, is_cut)
                 timeline.set_at_arrival(dipping)
+                # Frame generation for 60 fps games: only then does the timeline look for one (Off changes nothing)
+                timeline.set_fast_allowed(hz > 60 and sink is not None and gt_fn is None and settings is not None
+                                          and getattr(settings, "fill_60", False))
                 added = timeline.tick(is_new, is_cut, tick.frame, tick.t_arrival)
                 was_timed = timed
                 # Not before the timeline has a frame: interpolation turned on at a repeat tick, while the game was
@@ -715,6 +752,9 @@ class Pipeline:
                 # interpolation was off, so it held frames from before; it starts afresh at the toggle now).
                 timed = double is None and bool(timeline.frames) and (dipping or (timeline.uneven and sink is not None and gt_fn is None
                                                                and (settings is None or getattr(settings, "even_out", True))))
+                # A 60 fps game at 90 or 120 fps output: frames between its frames, on the same timeline
+                fast60 = not timed and timeline.fast_allowed and timeline.fast
+                timed = timed or (bool(timeline.frames) and fast60)
                 if timed != was_timed:
                     if timed and dipping:
                         unshown = None
@@ -723,6 +763,14 @@ class Pipeline:
                             toasted.add("dips")
                             sink.toast("Game dipping below 30 fps: SmoovPlay is spacing its frames by when they "
                                        "arrived (Dip smoothing)", 6.0)
+                    elif timed and fast60:
+                        unshown = None
+                        print(f"[pipeline] game at about {timeline.fps()} fps: drawing frames between its frames "
+                              f"for {hz} fps")
+                        if hasattr(sink, "toast") and "fast" not in toasted:
+                            toasted.add("fast")
+                            sink.toast(f"Game at about {timeline.fps()} fps: SmoovPlay is drawing frames between its "
+                                       f"frames for {hz} fps (Frame generation for 60 fps games)", 6.0)
                     elif timed:
                         unshown = None
                         print(f"[pipeline] game at about {timeline.fps()} fps: evening out its frames")
@@ -753,6 +801,8 @@ class Pipeline:
                 elif timed:
                     if dipping:
                         st.dip_ticks += 1
+                    elif fast60:
+                        st.fast_ticks += 1
                     else:
                         st.uneven_ticks += 1
                         if is_new:
@@ -770,7 +820,7 @@ class Pipeline:
                             frame = pl.a.frame
                         else:
                             slot = self._timed_pair(pl.a, pl.b, slot, in_slot)
-                            frame = self._generated(it.interpolate(slot, pl.t), gpu_out)
+                            frame = self._generated(interp_timed(slot, pl.t), gpu_out)
                         st.uneven_waits += pl.waiting
                         if k < len(phases) - 1:
                             early_cmd = present(frame, ov_text) or early_cmd
@@ -789,7 +839,7 @@ class Pipeline:
                 if timed or double is not None:  # (KVLR: 2x)
                     pass  # shown above
                 elif action is Action.INTERP:
-                    out = self._generated(it.interpolate(slot, mid_t), gpu_out)
+                    out = self._generated(interp_timed(slot, mid_t), gpu_out)
                     # --score has ground truth only at the midpoint
                     if gt_fn is not None and key_gpu is not None and mid_t == 0.5:
                         to_score = (key_frame, key_content)  # scored once the frame is on screen
@@ -814,6 +864,9 @@ class Pipeline:
             (st.proc_interp_ms if action is Action.INTERP else st.proc_other_ms).append(last_proc)
             st.actions[action.value] += 1
             if on_tick is not None:
+                if hz > 60:  # the extra in-between frames this tick showed, or skipped as it was behind (all before now)
+                    tick.extra["extra_shown"] = st.quarter_shown - extra0[0]
+                    tick.extra["extra_skipped"] = st.quarter_skipped - extra0[1]
                 on_tick(tick, diff, action, last_proc, t0)
 
             cmd = None
@@ -839,7 +892,8 @@ class Pipeline:
                         print(f"[pipeline] {said}")
                         if hasattr(sink, "toast"):
                             sink.toast(said, 8.0)
-                    advice = rate_advice(game_fps, test, even) if enabled or test else ""
+                    fill60 = hz > 60 and settings is not None and getattr(settings, "fill_60", False)
+                    advice = rate_advice(game_fps, test, even, fill60) if enabled or test else ""
                     if not advice:
                         off_since, note = None, ""
                     else:
@@ -923,6 +977,7 @@ class Pipeline:
                         timeline, in_slot = FrameTimeline(), [-1, -1]  # afresh too: its frames are from before
                         print(f"[pipeline] interpolation {'ON' if enabled else 'OFF'}")
 
+        drain_gpu_events(sync=True)
         st.wall_s = time.perf_counter() - t_start
         return st
 
@@ -954,9 +1009,9 @@ class Pipeline:
         return slot
 
     def _generated(self, frame: torch.Tensor, gpu_out: bool):
-        """A generated frame for the sink, waited for (a sync point, so timings are real)."""
+        """A generated frame for the sink. On the GPU path, stay async on the current CUDA stream so
+        VFG/RIFE -> VSR -> GL overlap without a CPU-GPU sync bubble."""
         if gpu_out:
-            torch.cuda.current_stream().synchronize()
             return frame
         self._out_pinned.copy_(frame)  # blocking D2H copy
         return self._out_np

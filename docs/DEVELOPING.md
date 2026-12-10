@@ -142,12 +142,14 @@ made-up PCs.
 | Frame generation | On / Off | live |
 | Output frame rate | 60 / 90 / 120 fps | live (falls back to 60 when the GPU can't keep up) |
 | Even out 40-60 fps | On / Off (Experimental: even motion for games between 30 and 60 fps) | live |
+| Frame generation for 60 fps games | Off / On (Experimental: at 90 and 120 fps output, frames between a 60 fps game's) | live |
 | Dip smoothing | Off / On (Experimental: a 30 fps game's dips become a brief slow-down) | live |
 | Upscaler | AMD FSR 1 / NVIDIA RTX VSR / Bilinear (others may come later) | live |
 | Sharpening | Off / Minimal … Max (AMD RCAS after any upscaler, or none; a level carried over from FSR sharpening applies only while FSR 1 enlarges until it's changed) | live |
 | RTX VSR quality | Low / Medium / High / Ultra (Experimental: RTX VSR comes with NVIDIA VFG's download) | live |
 | Monitor | Main display / each connected display (shown with more than one display) | next Play |
 | Stats overlay, Fullscreen, VSync | On / Off | live |
+| Hide cursor | Off / On (hides the pointer over the video window; not used with app window capture) | live |
 | Stats overlay style | Minimal (frames on screen, the game's rate, the delay, a keeping-up dot) / Detailed | live |
 | Stats overlay position, size | Top left / Top right / Bottom left / Bottom right; Small (out of the HUD's way) / Medium / Large | live |
 | Window presentation | Standard / Low delay (Experimental: DXGI flip model, so a window skips the compositor's copy and G-Sync works in a window; fullscreen uses Standard; `--present gl\|dxgi`). With Windows' HDR on for the main display it's always DXGI, fullscreen as a borderless window: OpenGL's own fullscreen switches the display to SDR while it's in front (`FRAMEGEN_KEEP_HDR=0` turns this off) | next Play |
@@ -415,8 +417,13 @@ Timing from a recorded clip, not a live stream, paced at 60 Hz with the OpenGL w
 - **Measure the whole delay yourself** with a phone's 240 fps slow motion and `scripts/latency_video.py`: film
   the controller and screen (`press`: button to screen), or the PS5's own HDMI picture beside SmoovPlay's
   (`side`: what Remote Play and SmoovPlay add). The script's help says how to film it.
-- **60 fps games pass through unchanged.** There are no gaps to fill. To see what SmoovPlay would do with one
-  anyway, use [test mode](../README.md#only-have-60-fps-games-use-test-mode).
+- **60 fps games pass through unchanged at 60 fps output.** There are no gaps to fill. At 90 and 120 fps,
+  **Frame generation for 60 fps games** (off by default, Experimental) puts the game's frames on the same timeline as
+  Even out 40-60 fps (`FrameTimeline.fast`) and draws the frames between them: one AI frame per game frame. It
+  adds about 15 ms of delay at 120 fps: the delay test (L) on a real PS5 stream with a 60 fps game, RIFE 4.22 lite
+  and FSR 1 on a Ryzen 9 9950X3D and an RTX 4090, gave SmoovPlay 21 ms with it on and 6 ms with it off (one run each,
+  the median of 6 presses). Also tested on simulated 60 fps games. To score the AI frames against real ones, use
+  [test mode](../README.md#only-have-60-fps-games-use-test-mode).
 - **Games between 40 and 60 fps** (unlocked performance modes) send their frames unevenly over a 60 Hz stream, so
   they stutter. **Even out 40-60 fps** (on by default, Experimental) times each frame and draws evenly spaced ones
   from them, for about one frame (17 ms) more delay. Tested with real footage played as 43 and 47 fps games, not yet

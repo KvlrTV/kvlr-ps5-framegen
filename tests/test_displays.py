@@ -88,6 +88,23 @@ def test_refresh_hides_monitor_setting_for_zero_or_one_monitor():
     assert "monitor" not in [r[1].key for r in menu.page_rows("Display") if r[0] == "setting"]
 
 
+def test_no_monitors_hint_names_windows_only_on_windows(monkeypatch):
+    # #94: off Windows no monitors are listed, and the hint mustn't promise Windows' main display there.
+    import importlib.util
+    for platform in ("win32", "linux", "darwin") if sys.platform == "win32" else ("linux", "darwin"):
+        says_windows = platform == "win32"  # (Windows' own code only loads on Windows)
+        monkeypatch.setattr(sys, "platform", platform)
+        spec = importlib.util.spec_from_file_location(f"_displays_{platform}", displays.__file__)
+        mod = importlib.util.module_from_spec(spec)
+        monkeypatch.setitem(sys.modules, spec.name, mod)  # (its dataclasses look themselves up there)
+        spec.loader.exec_module(mod)
+        if platform != "win32":
+            assert mod.list_monitors() == []
+        mod.refresh([])
+        assert ("Windows' main display" in mod.HINTS["primary"]) is says_windows
+        assert mod.HINTS["primary"] == mod.NO_MONITORS_HINT
+
+
 def test_refresh_exposes_choices_hints_and_menu_row_for_multiple_monitors():
     displays.refresh([MON_PRIMARY, MON_SECOND])
     assert displays.CHOICES == ["primary", MON_PRIMARY.id, MON_SECOND.id]

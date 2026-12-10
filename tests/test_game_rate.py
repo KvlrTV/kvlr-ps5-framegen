@@ -207,6 +207,7 @@ def test_a_45_fps_game_is_evened_out(monkeypatch):
     assert st.actions["interp"] > 300 and "even timing" in st.summary()
     assert any("evened out" in line for line in st.results())
     assert rate_advice(45.0, False, even=True) == "" and rate_advice(58.0, False, even=True)
+    assert rate_advice(59.6, False, fill60=True) == "" and rate_advice(46.0, False, fill60=True)  # 90/120 fps out
 
 
 def test_a_30_fps_game_gets_no_advice(monkeypatch):

@@ -39,10 +39,12 @@ import av
 import numpy as np
 from av.video.frame import PictureType
 
+from .paths import data_dir
+
 ROOT = Path(__file__).resolve().parents[1]
 # A before & after video being made keeps a file here named after its process id, holding the video's path, so the
 # launcher knows. It carries on after the video window and the launcher close; updating SmoovPlay would stop it.
-SAVING_DIR = Path(os.environ.get("APPDATA", Path.home())) / "framegen" / "saving"
+SAVING_DIR = data_dir() / "saving"
 TB = 90000  # MPEG-TS clock: every timestamp here is in 1/90000 s
 OFFSET = 10 * TB  # timestamps start 10 s in, so none is ever negative
 LENGTHS = (0, 30, 60, 120, 300)  # settings.replay's choices, in seconds (0: off)
@@ -67,6 +69,14 @@ ENCODERS = {
     "h264_qsv": {"preset": "veryfast", "forced_idr": "1", "bf": "0", "async_depth": "1"},
     "libx264": {"preset": "superfast", "tune": "zerolatency", "forced-idr": "1", "crf": "21"},
 }
+if sys.platform == "darwin":
+    # A Mac's media engine, first since none of the others are there. It hands back its first packets a few frames
+    # late, which the ring doesn't mind, since each packet keeps its own time.
+    ENCODERS = {"h264_videotoolbox": {"realtime": "1", "prio_speed": "1", "allow_sw": "0", "bf": "0"}, **ENCODERS}
+# The after track (every frame shown, up to 90 a second): NVENC may hold 3 frames instead of finishing each before
+# taking the next. Waiting on each, encoding fell behind at 90 fps once the pipeline stopped waiting for the graphics
+# card after each frame (#79): up to about 190 frames dropped a minute. A saved clip just ends 3 frames (33 ms) sooner.
+QUEUED = {"h264_nvenc": {"delay": "3", "zerolatency": "0"}}
 _works: dict[str, bool] = {}
 
 
@@ -101,13 +111,17 @@ def _try_encoder(name: str) -> bool:
         return False
 
 
-def _configure_video(stream, name: str, w: int, h: int, nominal: int, bits_per_frame: float, bt709: bool) -> None:
+def _configure_video(stream, name: str, w: int, h: int, nominal: int, bits_per_frame: float, bt709: bool,
+                     queued: bool = False) -> None:
+    """queued: the encoder may hold a few frames (QUEUED), for the live after track."""
     cc = stream.codec_context
     cc.width, cc.height, cc.pix_fmt = w, h, "yuv420p"
     cc.time_base = stream.time_base = Fraction(1, TB)
     cc.framerate = Fraction(nominal)
     cc.gop_size = 2 * nominal  # keyframes are asked for every KEY_EVERY_S anyway
     opts = dict(ENCODERS.get(name, {}))
+    if queued:
+        opts.update(QUEUED.get(name, {}))
     if name != "libx264":  # x264 goes by quality (crf); the others by bit rate
         rate = int(min(MAX_BITRATE, bits_per_frame * nominal))
         cc.bit_rate = rate
@@ -277,10 +291,11 @@ def _cut(ring: list, start: int, end: int, at_key: bool = True) -> list:
 
 # ---- saving ---------------------------------------------------------------------------------------------------
 def videos_folder() -> Path:
-    """Where clips go: SMOOVPLAY_REPLAY_DIR if set, else Videos\\SmoovPlay (wherever Windows keeps Videos)."""
+    """Where clips go: SMOOVPLAY_REPLAY_DIR if set, else Videos\\SmoovPlay (wherever Windows keeps Videos), or on a
+    Mac Movies/SmoovPlay."""
     if os.environ.get("SMOOVPLAY_REPLAY_DIR"):
         return Path(os.environ["SMOOVPLAY_REPLAY_DIR"])
-    base = Path.home() / "Videos"
+    base = Path.home() / ("Movies" if sys.platform == "darwin" else "Videos")
     if sys.platform == "win32":
         try:
             import uuid
@@ -711,7 +726,7 @@ class Recorder:
     def _video_stream(self, container, enc: str, w: int, h: int, before: bool):
         nominal, bpp = (BEFORE_NOMINAL, BEFORE_BPP) if before else (AFTER_NOMINAL, AFTER_BPP)
         s = container.add_stream(enc, rate=nominal)
-        _configure_video(s, enc, w, h, nominal, bpp * w * h, self.device == "cuda")
+        _configure_video(s, enc, w, h, nominal, bpp * w * h, self.device == "cuda", queued=not before)
         return s
 
     def _encode_video(self, name: str, t: float, w: int, h: int, payload, release) -> None:
@@ -926,6 +941,11 @@ class Recorder:
             proc = subprocess.Popen(cmd, cwd=ROOT, creationflags=flags, stdin=subprocess.DEVNULL,
                                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8",
                                     errors="replace")
+            if sys.platform != "win32":  # the same below-normal priority, as nice 10
+                try:
+                    os.setpriority(os.PRIO_PROCESS, proc.pid, 10)
+                except OSError:
+                    pass
             with self._lock:
                 self._making = [p for p in self._making if p.poll() is None] + [proc]
             print(f"[replay] before & after of {secs:.1f} s: being made in the background (process {proc.pid})")

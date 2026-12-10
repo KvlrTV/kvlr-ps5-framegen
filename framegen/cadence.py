@@ -285,6 +285,9 @@ UNEVEN_OFF = (35, 58)  # ...and outside which it switches off again
 UNEVEN_DWELL = 60  # ticks (a second) the rate has to stay there first, so a 30 fps game's 60 fps menu doesn't
 # flip it on and off
 UNEVEN_MAX_DELAY = 2.0  # ticks
+# A 60 fps game (FrameTimeline.fast): new frames in the last second at which it counts as one, and below which it
+# stops. At 90 and 120 fps output the pipeline draws frames between its frames on the same timeline.
+FAST_ON, FAST_OFF = 57, 54
 
 # Dip smoothing (DipWatch, FrameTimeline.at_arrival): a 30 fps game that misses its slot shows a frame
 # for 3 ticks (50 ms) or, waiting for the next 30 fps slot, 4 (67 ms; Gotham Knights' hitches on PS5 Remote Play).
@@ -370,6 +373,11 @@ class FrameTimeline:
     ticks behind the display's (place()), drawing the in-between frame at the right fraction, so motion is even at
     60, 90 or 120 fps.
 
+    fast (a game at about 60 fps, FAST_ON): no gaps to fill at 60 fps, but at 90 and 120 fps output the pipeline
+    places frames on this timeline too, drawing the ones between the game's. The delay then has no margin
+    (_want_delay), so a steady 60 fps game is shown on whole ticks: at 120 fps every other frame is the game's own and
+    the rest are halfway frames, instead of every frame being drawn at 0.45 and 0.95.
+
     at_arrival (Dip smoothing, while DipWatch says the game is dipping): each new frame's time is the
     tick it arrived on, not the average spacing, and the delay may grow to DIP_MAX_DELAY, so a frame the game held
     for 3 or 4 ticks is waited for and the frames either side are spread to match.
@@ -385,6 +393,9 @@ class FrameTimeline:
         self.frames: deque[TimedFrame] = deque()  # the frame at or before the last game time shown, and later ones
         self.delay = 1.0  # ticks between the display's time and the game time it shows
         self.uneven = False
+        self.fast = False  # a game at about 60 fps (FAST_ON), looked for only while allowed (set_fast_allowed)
+        self._fast_dwell = 0
+        self.fast_allowed = False
         self._ids = 0
         self._arrivals: deque = deque(maxlen=k + 1)  # ticks at which the last few new frames arrived
         self._need: deque = deque(maxlen=k)  # for each of them: the least delay that would have waited for it
@@ -393,6 +404,14 @@ class FrameTimeline:
         self._dwell = 0
         self._hz, self._j = 0, 0  # slots(): the output rate, and the next output frame's number
         self.at_arrival = False  # Dip smoothing: frames timed as they arrived (set_at_arrival)
+
+    def set_fast_allowed(self, on: bool) -> None:
+        """Frame generation for 60 fps games is on, at 90 or 120 fps output. Until then `fast` stays False, so with
+        the setting off the timeline times every game's frames exactly as before it existed: fast takes the delay's
+        margin away, which would change Even out 40-60 fps for a game at 57 or 58 fps."""
+        self.fast_allowed = on
+        if not on:
+            self.fast, self._fast_dwell = False, 0
 
     def set_at_arrival(self, on: bool) -> None:
         if on == self.at_arrival:
@@ -416,7 +435,9 @@ class FrameTimeline:
         return sum(self._recent) if len(self._recent) == self._recent.maxlen else None
 
     def _want_delay(self) -> float:
-        return min(DIP_MAX_DELAY if self.at_arrival else UNEVEN_MAX_DELAY, max(self._need, default=1.0) + 0.05)
+        # A 60 fps game's frames get whole-tick times (tick()), so the least delay that waits for them is exact.
+        margin = 0.0 if self.fast and not self.at_arrival else 0.05
+        return min(DIP_MAX_DELAY if self.at_arrival else UNEVEN_MAX_DELAY, max(self._need, default=1.0) + margin)
 
     def tick(self, is_new: bool, is_cut: bool = False, frame=None, t_arrival: float = 0.0) -> TimedFrame | None:
         """One tick of the stream; a new frame goes on the timeline (and is returned)."""
@@ -458,6 +479,18 @@ class FrameTimeline:
             self.uneven, self._dwell = want_on, 0
             if want_on:
                 self.delay = self._want_delay()
+        if self.fast_allowed:
+            want_fast = self.fast
+            if fps is not None:
+                if fps >= FAST_ON:
+                    want_fast = True
+                elif fps <= FAST_OFF:
+                    want_fast = False
+            self._fast_dwell = self._fast_dwell + 1 if want_fast != self.fast else 0
+            if self._fast_dwell >= UNEVEN_DWELL:
+                self.fast, self._fast_dwell = want_fast, 0
+                if want_fast:
+                    self.delay = self._want_delay()
         return added
 
     def slots(self, hz: int) -> list[float]:
