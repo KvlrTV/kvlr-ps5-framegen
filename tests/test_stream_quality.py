@@ -175,7 +175,7 @@ def test_the_pipeline_puts_the_sources_notes_on_the_window_once():
 def test_chiaki_ngs_stream_header_gives_the_note_and_another_apps_doesnt(app, capsys):
     from framegen.chiaki_tap import ChiakiSource, FrameTap
     from framegen.tapsys import unlink
-    name = "Local\\chiaki-frametap-quality-test"
+    name = "Local\\chiaki-ft-quality-test"  # with "-audio", within macOS's 31 characters
     writer = FrameTap(name, name + "-frame")
     try:
         writer.begin(0, 640, 360, 60)  # H.264 at 360p, as chiaki-ng was set on 28 Nov
