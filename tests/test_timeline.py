@@ -180,8 +180,9 @@ def test_the_pipeline_shows_even_motion(hz):
 
 
 # ---- a 60 fps game at 90 and 120 fps output (FrameTimeline.fast)
-def _play_fast(arr, ticks, hz):
+def _play_fast(arr, ticks, hz, allowed=True):
     tl = FrameTimeline()
+    tl.set_fast_allowed(allowed)
     pos, interps = [], 0
     for n in range(ticks):
         tl.tick(n in arr, frame=arr.get(n), t_arrival=n)
@@ -201,6 +202,18 @@ def test_a_60_fps_game_gets_even_frames_between_its_own(hz):
     # Where an output frame lands on a game frame it's shown as it is (every other one at 120, every third at 90);
     # the rest are drawn: one AI frame per game frame at either rate.
     assert abs(interps / len(pos) * hz / 60 - 1) < 0.01
+
+
+def test_with_the_setting_off_a_60_fps_game_is_timed_as_before():
+    """Off (or at 60 fps output), the timeline never looks for a 60 fps game, so the delay keeps its margin and Even
+    out 40-60 fps times a game at 57 or 58 fps as it did before the setting existed."""
+    for fps in (57.5, 60):
+        _, _, tl = _play_fast(_game_times(fps, 600, phase=0.0), 600, 120, allowed=False)
+        assert not tl.fast and tl.delay > 0.04
+    tl = _play_fast({n: float(n) for n in range(600)}, 600, 120)[2]
+    assert tl.fast
+    tl.set_fast_allowed(False)  # turned off mid-game
+    assert not tl.fast
 
 
 def test_30_and_45_fps_games_dont_count_as_60():

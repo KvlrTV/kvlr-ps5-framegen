@@ -393,8 +393,9 @@ class FrameTimeline:
         self.frames: deque[TimedFrame] = deque()  # the frame at or before the last game time shown, and later ones
         self.delay = 1.0  # ticks between the display's time and the game time it shows
         self.uneven = False
-        self.fast = False  # a game at about 60 fps (FAST_ON)
+        self.fast = False  # a game at about 60 fps (FAST_ON), looked for only while allowed (set_fast_allowed)
         self._fast_dwell = 0
+        self.fast_allowed = False
         self._ids = 0
         self._arrivals: deque = deque(maxlen=k + 1)  # ticks at which the last few new frames arrived
         self._need: deque = deque(maxlen=k)  # for each of them: the least delay that would have waited for it
@@ -403,6 +404,14 @@ class FrameTimeline:
         self._dwell = 0
         self._hz, self._j = 0, 0  # slots(): the output rate, and the next output frame's number
         self.at_arrival = False  # Dip smoothing: frames timed as they arrived (set_at_arrival)
+
+    def set_fast_allowed(self, on: bool) -> None:
+        """Frame generation for 60 fps games is on, at 90 or 120 fps output. Until then `fast` stays False, so with
+        the setting off the timeline times every game's frames exactly as before it existed: fast takes the delay's
+        margin away, which would change Even out 40-60 fps for a game at 57 or 58 fps."""
+        self.fast_allowed = on
+        if not on:
+            self.fast, self._fast_dwell = False, 0
 
     def set_at_arrival(self, on: bool) -> None:
         if on == self.at_arrival:
@@ -470,17 +479,18 @@ class FrameTimeline:
             self.uneven, self._dwell = want_on, 0
             if want_on:
                 self.delay = self._want_delay()
-        want_fast = self.fast
-        if fps is not None:
-            if fps >= FAST_ON:
-                want_fast = True
-            elif fps <= FAST_OFF:
-                want_fast = False
-        self._fast_dwell = self._fast_dwell + 1 if want_fast != self.fast else 0
-        if self._fast_dwell >= UNEVEN_DWELL:
-            self.fast, self._fast_dwell = want_fast, 0
-            if want_fast:
-                self.delay = self._want_delay()
+        if self.fast_allowed:
+            want_fast = self.fast
+            if fps is not None:
+                if fps >= FAST_ON:
+                    want_fast = True
+                elif fps <= FAST_OFF:
+                    want_fast = False
+            self._fast_dwell = self._fast_dwell + 1 if want_fast != self.fast else 0
+            if self._fast_dwell >= UNEVEN_DWELL:
+                self.fast, self._fast_dwell = want_fast, 0
+                if want_fast:
+                    self.delay = self._want_delay()
         return added
 
     def slots(self, hz: int) -> list[float]:

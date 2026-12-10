@@ -706,6 +706,9 @@ class Pipeline:
                 is_cut = is_new and (cuts.update(diff.mean_diff, diff.cut) | tick.damaged)
                 action = sched.step(is_new, is_cut)
                 timeline.set_at_arrival(dipping)
+                # Frame generation for 60 fps games: only then does the timeline look for one (Off changes nothing)
+                timeline.set_fast_allowed(hz > 60 and sink is not None and gt_fn is None and settings is not None
+                                          and getattr(settings, "fill_60", False))
                 added = timeline.tick(is_new, is_cut, tick.frame, tick.t_arrival)
                 was_timed = timed
                 # Not before the timeline has a frame: interpolation turned on at a repeat tick, while the game was
@@ -714,8 +717,7 @@ class Pipeline:
                 timed = bool(timeline.frames) and (dipping or (timeline.uneven and sink is not None and gt_fn is None
                                                                and (settings is None or getattr(settings, "even_out", True))))
                 # A 60 fps game at 90 or 120 fps output: frames between its frames, on the same timeline
-                fast60 = (not timed and timeline.fast and hz > 60 and sink is not None and gt_fn is None
-                          and settings is not None and getattr(settings, "fill_60", False))
+                fast60 = not timed and timeline.fast_allowed and timeline.fast
                 timed = timed or (bool(timeline.frames) and fast60)
                 if timed != was_timed:
                     if timed and dipping:
