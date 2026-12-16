@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.3.17
+
+**Smooth at 90 and 120 fps again**
+- **In-between frames are evenly spaced again** ([#104](https://github.com/smoovplay/smoovplay/issues/104)). In
+  0.3.16, motion at 90 and 120 fps could feel much less smooth than in 0.3.15, with the FPS counter still at 90 or
+  120. 0.3.16 stopped waiting for the graphics card to finish each in-between frame, so SmoovPlay timed frames the
+  card hadn't drawn yet. Each in-between frame reached the screen late, by as long as the card took to draw it, while
+  the game's own frames came on time. With 6 ms per in-between frame at 90 fps, each of a 30 fps game's frames stayed
+  on screen for about 19 of its 33 ms, and each in-between frame for about 7. SmoovPlay waits for each in-between
+  frame again, as 0.3.15 did, so they're evenly spaced. 60 fps output wasn't affected. Thanks to
+  [@hanafytech](https://github.com/hanafytech) for the careful report and the side-by-side with 0.3.15!
+- **About 0.3.16's lower delay.** The lower delay and the extra 90 fps frames that 0.3.16 reported came from the same
+  timing: SmoovPlay measured them when it asked for each frame, not when the card had drawn it. Delay and extra frames
+  are back to 0.3.15's.
+
 ## 0.3.16
 
 **Smoother at 90 and 120 fps**
