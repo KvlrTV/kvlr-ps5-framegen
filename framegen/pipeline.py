@@ -1009,9 +1009,15 @@ class Pipeline:
         return slot
 
     def _generated(self, frame: torch.Tensor, gpu_out: bool):
-        """A generated frame for the sink. On the GPU path, stay async on the current CUDA stream so
-        VFG/RIFE -> VSR -> GL overlap without a CPU-GPU sync bubble."""
+        """A generated frame for the sink, waited for. The frame pacer (run()'s present) times each frame by the
+        CPU's clock, so the frame has to be finished when it does. 0.3.16 (#79) didn't wait: the CPU ran ahead of the
+        GPU and presented every frame on time by its own clock, while each in-between frame reached the screen only
+        when the GPU had drawn it, late by that time, and the game's own frames still came on time. At 90 fps a 30
+        fps game's frame then stayed up about 19 ms of its 33 and each in-between frame about 7 (#104;
+        tests/test_pipeline_sync.py). The timings (delay, behind, sound held back) are also when frames are
+        ready again, not when the CPU asked for them."""
         if gpu_out:
+            torch.cuda.current_stream().synchronize()
             return frame
         self._out_pinned.copy_(frame)  # blocking D2H copy
         return self._out_np
