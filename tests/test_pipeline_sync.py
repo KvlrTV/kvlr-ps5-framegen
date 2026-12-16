@@ -1,4 +1,5 @@
-"""Targeted tests for async GPU output and CUDA event interpolation timing in framegen.pipeline."""
+"""The GPU path in framegen.pipeline: each generated frame finished before the pacer times it (#104), and CUDA event
+interpolation timing."""
 
 import math
 import time
@@ -47,27 +48,27 @@ def _bare_pipeline(interp) -> Pipeline:
     return p
 
 
-def test_generated_gpu_out_does_not_synchronize_stream(monkeypatch):
-    """_generated(gpu_out=True) returns the GPU tensor directly without calling current_stream/synchronize."""
+class _FakeStream:
+    """torch.cuda.current_stream() without a graphics card: counts the waits."""
+
+    def __init__(self) -> None:
+        self.syncs = 0
+        self.cuda_stream = 0
+
+    def synchronize(self) -> None:
+        self.syncs += 1
+
+
+def test_generated_gpu_out_waits_for_the_frame(monkeypatch):
+    """_generated(gpu_out=True) returns the GPU tensor itself, once the GPU has finished it (#104: the pacer times
+    finished frames)."""
     p = _bare_pipeline(_DummyInterp("cpu"))
-    calls = 0
-
-    def fail_current_stream(*args, **kwargs):
-        nonlocal calls
-        calls += 1
-        raise AssertionError("torch.cuda.current_stream() must not be called on gpu_out=True")
-
-    def fail_stream_sync(*args, **kwargs):
-        nonlocal calls
-        calls += 1
-        raise AssertionError("Stream.synchronize() must not be called on gpu_out=True")
-
-    monkeypatch.setattr(torch.cuda, "current_stream", fail_current_stream)
-    monkeypatch.setattr(torch.cuda.Stream, "synchronize", fail_stream_sync)
+    stream = _FakeStream()
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda *a, **k: stream)
 
     gpu_frame = torch.full((8, 8, 3), 7, dtype=torch.uint8)
     assert p._generated(gpu_frame, gpu_out=True) is gpu_frame
-    assert calls == 0
+    assert stream.syncs == 1
 
     cpu_frame = torch.full((8, 8, 3), 19, dtype=torch.uint8)
     out_np = p._generated(cpu_frame, gpu_out=False)
@@ -105,6 +106,7 @@ def test_async_cuda_event_timing_drain_and_teardown_mocked(monkeypatch):
 
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(torch.cuda, "Event", _FakeEvent)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda *a, **k: _FakeStream())
 
     class _GpuSink:
         gpu = True
@@ -160,8 +162,113 @@ def test_async_cuda_event_timing_drain_and_teardown_mocked(monkeypatch):
     assert len(synced_events) == 1
 
 
-def test_async_cuda_event_timing_without_per_tick_sync(monkeypatch):
-    """gpu_out=True uses async cuda.Event pairs for gpu_interp_ms while proc_interp_ms keeps whole-tick times."""
+class _Clock:
+    """Virtual time for the pipeline module: perf_counter() reads it, sleep() moves it on."""
+
+    def __init__(self) -> None:
+        self.t = 0.0
+
+    def perf_counter(self) -> float:
+        return self.t
+
+    def sleep(self, s: float) -> None:
+        self.t += max(0.0, s)
+
+
+class _Gpu:
+    """One queue of GPU work run in the order it was issued, as on the CUDA stream: issuing returns at once, and a
+    synchronize() waits (moves the clock on) until everything issued so far is done."""
+
+    def __init__(self, clock: _Clock) -> None:
+        self.clock, self.free_at = clock, 0.0
+
+    def run(self, ms: float) -> None:
+        self.free_at = max(self.free_at, self.clock.t) + ms / 1000
+
+    def synchronize(self) -> None:
+        self.clock.t = max(self.clock.t, self.free_at)
+
+
+class _GpuCostInterp(_DummyInterp):
+    """_DummyInterp whose work takes GPU time: GEN_MS for each in-between frame (NVIDIA VFG or RIFE with Steady HUD
+    on a 1080p stream), a little for loading and preparing a game frame."""
+
+    GEN_MS = 6.0
+
+    def __init__(self, gpu: _Gpu) -> None:
+        super().__init__("cpu")
+        self.gpu = gpu
+
+    def load(self, frame) -> None:
+        self.gpu.run(0.2)
+        super().load(frame)
+
+    def prepare(self, slot: int) -> None:
+        self.gpu.run(1.0)
+        super().prepare(slot)
+
+    def interpolate(self, slot: int, t: float = 0.5):
+        self.gpu.run(self.GEN_MS)
+        return super().interpolate(slot, t)
+
+
+@pytest.mark.parametrize("hz, gen_ms", [(90, 6.0), (120, 4.0)])
+def test_paced_frames_reach_the_screen_evenly(monkeypatch, hz, gen_ms):
+    """#104: the pacer spaces presents by the CPU's clock, so a generated frame has to be finished on the GPU when
+    it's timed. In 0.3.16 (#79) the pipeline no longer waited for it: the CPU ran ahead, every in-between frame
+    reached the screen as late as the GPU took to draw it, and the game's own frames came on time. Here a frame
+    reaches the screen once the GPU has done everything issued before its present (stream order), and the spacing
+    must stay even. 0.3.16's code fails it: at 90 fps with 6 ms a frame, 19.4, 6.5 and 7.4 ms apart, over and over
+    (each 30 fps frame up for 19 ms, each in-between frame for 7), with the FPS counter at 90; at 120 fps, 3.7 to
+    14.0 ms. With 2.5 ms a frame it's still 15.9, 6.9 and 10.6 at 90."""
+    import types
+
+    import framegen.pipeline as pipeline_mod
+
+    clock = _Clock()
+    gpu = _Gpu(clock)
+    monkeypatch.setattr(pipeline_mod, "time", types.SimpleNamespace(perf_counter=clock.perf_counter,
+                                                                    sleep=clock.sleep))
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda *a, **k: types.SimpleNamespace(
+        synchronize=gpu.synchronize, cuda_stream=0))
+
+    shown: list[float] = []
+
+    class _ScreenSink:
+        gpu = True  # takes generated frames as they are (the GL window with CUDA-GL interop)
+
+        def write(self, frame, text=None):
+            shown.append(max(clock.t, gpu.free_at))  # on screen once the GPU gets to it
+            gpu.run(0.5)  # upload, upscale, present
+            return None
+
+    def ticks(n: int):
+        """A 30 fps game on a 60 Hz stream: a new frame every other tick (two pictures in turn, close enough not to
+        be a scene cut). Waiting for a tick is time passing."""
+        for i in range(n):
+            arrival = i / 60
+            clock.t = max(clock.t, arrival)
+            yield Tick(torch.full((8, 8, 3), (i // 2) % 2 * 20, dtype=torch.uint8), arrival, i,
+                       new_hint=(i % 2 == 0))
+
+    interp = _GpuCostInterp(gpu)
+    interp.GEN_MS = gen_ms
+    st = _bare_pipeline(interp).run(
+        ticks(240), _ScreenSink(), label="RIFE",
+        settings=Settings({"hz": hz, "even_out": False, "overlay": False, "interp": True}),
+    )
+    assert st.actions["interp"] > 100
+    steps_ms = [(b - a) * 1000 for a, b in zip(shown, shown[1:])][60:]  # after the first 60 frames
+    assert len(steps_ms) > 2 * hz and st.quarter_skipped == 0  # every in-between frame shown: hz frames a second
+    tick = 1000 / hz
+    worst = (min(steps_ms), max(steps_ms))
+    assert worst[0] >= 0.85 * tick and worst[1] <= 1.25 * tick, (
+        f"uneven at {hz} fps: frames {worst[0]:.1f} to {worst[1]:.1f} ms apart (want about {tick:.1f})")
+
+
+def test_cuda_event_timing_and_a_wait_for_each_generated_frame(monkeypatch):
+    """gpu_out=True uses cuda.Event pairs for gpu_interp_ms while proc_interp_ms keeps whole-tick times, and waits
+    for each generated frame before it's shown (#104)."""
     if not torch.cuda.is_available():
         pytest.skip("CUDA not available")
 
@@ -220,8 +327,8 @@ def test_async_cuda_event_timing_without_per_tick_sync(monkeypatch):
         label="RIFE",
         settings=Settings({"hz": 60, "even_out": False, "overlay": False, "interp": True}),
     )
-    assert sync_calls == 0
     assert st.actions["interp"] > 0
+    assert sync_calls == st.actions["interp"]  # at 60 fps, one generated frame per interpolating tick
     assert len(st.gpu_interp_ms) == st.actions["interp"]
     assert all(math.isfinite(ms) and ms > 0.0 for ms in st.gpu_interp_ms), st.gpu_interp_ms
     assert len(st.proc_interp_ms) == st.actions["interp"]
